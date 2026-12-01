@@ -4,6 +4,8 @@ import hmac
 import hashlib
 import re
 import struct
+from functools import reduce
+from operator import xor
 from datetime import datetime, timezone
 import ipaddress
 import json
@@ -30,6 +32,9 @@ RECEIVERS_FILE = STATE_DIR / "receivers.json"
 FIRMWARE_DIR = STATE_DIR / "firmware"
 FIRMWARE_FILE = STATE_DIR / "firmware.json"
 FIRMWARE_SIZE = 4 * 1024 * 1024
+OTA_APP_OFFSET = 0x20000
+OTA_SLOT_SIZE = 0x1f0000
+OTA_MARKER = b"ESP_RADIO_OTA_LAYOUT_1\x00"
 VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 ID_RE = re.compile(r"[0-9a-f]{32}")
 PLAYLIST_FILE = STATE_DIR / "current.m3u8"
@@ -103,26 +108,85 @@ def validate_receiver(name, ip, port):
     return name.strip(), str(address), port
 
 
+def image_header(data, offset):
+    if (offset + 24 > len(data) or data[offset] != 0xe9
+            or not 1 <= data[offset+1] <= 16):
+        raise ValueError("Missing ESP32 bootloader or application image.")
+    if data[offset+12:offset+14] != b"\x00\x00":
+        raise ValueError("Expected the original ESP32 chip target.")
+
+
+def ota_application(data):
+    """Extract the exact unsigned ESP-IDF app image, without flash padding."""
+    slot = memoryview(data)[OTA_APP_OFFSET:OTA_APP_OFFSET+OTA_SLOT_SIZE]
+    image_header(slot, 0)
+    if (struct.unpack_from("<I", slot, 32)[0] != 0xabcd5432
+            or bytes(slot[80:112]).split(b"\0", 1)[0] != b"esp_radio_transmitter"
+            or bytes(slot[288:288+len(OTA_MARKER)]) != OTA_MARKER):
+        raise ValueError("Expected an OTA-capable ESP Radio Transmitter application.")
+    # All normal project builds append the ESP image SHA-256. Do not
+    # infer an app length by stripping 0xff: a valid hash may end in 0xff.
+    if slot[23] != 1:
+        raise ValueError("The OTA application must contain its ESP image hash.")
+    pos, checksum = 24, 0xef
+    for index in range(slot[1]):
+        if pos + 8 > len(slot):
+            raise ValueError("Truncated application segment header.")
+        _, length = struct.unpack_from("<II", slot, pos)
+        pos += 8
+        if length % 4 or length > len(slot) - pos:
+            raise ValueError("Invalid application segment length.")
+        if index == 0 and length < 256 + len(OTA_MARKER):
+            raise ValueError("Missing application compatibility descriptor.")
+        checksum = reduce(xor, slot[pos:pos+length], checksum)
+        pos += length
+    # The checksum is the last byte of a padded 16-byte boundary.
+    end = (pos + 16) & ~15
+    if end + 32 > len(slot) or slot[end-1] != checksum:
+        raise ValueError("Application checksum mismatch.")
+    if hashlib.sha256(slot[:end]).digest() != bytes(slot[end:end+32]):
+        raise ValueError("Application image SHA-256 mismatch.")
+    if bytes(slot[end+32:]) != b"\xff" * (len(slot)-end-32):
+        raise ValueError("Unexpected data after application image; use unsigned build outputs.")
+    return bytes(slot[:end+32])
+
+
 def validate_firmware(data):
-    # This project uses a 4 MiB original ESP32 flash image at address 0x0.
-    # Structural checks are not a signature or a test of the executable.
+    # This project uses 4 MiB original ESP32 images at address 0x0.
+    # Accept legacy full images, but offer OTA only for the new layout.
     if len(data) != FIRMWARE_SIZE:
         raise ValueError("Use a complete 4 MiB merged ESP32 flash image.")
     if data[:0x1000] != b"\xff" * 0x1000:
         raise ValueError("Expected an image starting at flash address 0x0.")
-    for offset in (0x1000, 0x10000):
-        if data[offset] != 0xe9 or not 1 <= data[offset+1] <= 16:
-            raise ValueError("Missing ESP32 bootloader or application image.")
-        if data[offset+12:offset+14] != b"\x00\x00":
-            raise ValueError("Expected the original ESP32 chip target.")
-    expected = [(1, 2, 0x9000, 0x6000), (1, 1, 0xf000, 0x1000),
-                (0, 0, 0x10000, 0x3f0000)]
-    for index, entry in enumerate(expected):
+    image_header(data, 0x1000)
+    common = [(1, 2, 0x9000, 0x6000), (1, 1, 0xf000, 0x1000)]
+    legacy = common + [(0, 0, 0x10000, 0x3f0000)]
+    ota = common + [(1, 0, 0x10000, 0x2000),
+                    (0, 0x10, OTA_APP_OFFSET, OTA_SLOT_SIZE),
+                    (0, 0x11, 0x210000, OTA_SLOT_SIZE)]
+    entries = []
+    for index in range(6):
         magic, kind, subtype, offset, size = struct.unpack_from("<HBBII", data, 0x8000 + 32*index)
-        if magic != 0x50aa or (kind, subtype, offset, size) != entry:
-            raise ValueError("Partition layout does not match ESP Radio Transmitter.")
+        if magic != 0x50aa:
+            if magic not in (0xffff, 0xebeb):
+                raise ValueError("Invalid partition table.")
+            break
+        entries.append((kind, subtype, offset, size))
+    if entries not in (legacy, ota):
+        raise ValueError("Partition layout does not match ESP Radio Transmitter.")
     if data[0x9000:0x10000] != b"\xff" * 0x7000:
         raise ValueError("NVS/PHY partitions must be blank. Merge build outputs, not a device flash dump.")
+    if entries == legacy:
+        image_header(data, 0x10000)
+        return {"layout": "legacy", "app_size": 0, "app_sha256": None}
+    if (data[0x10000:OTA_APP_OFFSET] != b"\xff" * (OTA_APP_OFFSET-0x10000)
+            or data[0x210000:] != b"\xff" * OTA_SLOT_SIZE):
+        raise ValueError("OTA metadata and the second app slot must be blank. Merge build outputs.")
+    app = ota_application(data)
+    version = app[48:80].split(b"\0", 1)[0].decode("utf-8", errors="replace")
+    return {"layout": "ota", "app_size": len(app),
+            "app_sha256": hashlib.sha256(app).hexdigest(),
+            "app_version": version}
 
 
 class Radio:
@@ -308,12 +372,24 @@ class Radio:
             versions.add(version.casefold())
             path = FIRMWARE_DIR / (ident + ".bin")
             if path.is_file() and not path.is_symlink() and path.stat().st_size == FIRMWARE_SIZE:
+                # Records from the pre-OTA server are all legacy images.
+                layout = item.get("layout", "legacy")
+                if layout not in ("legacy", "ota"):
+                    raise ValueError("Invalid firmware layout")
+                if layout == "ota":
+                    if (type(item.get("app_size")) is not int
+                            or not 0 < item["app_size"] <= OTA_SLOT_SIZE
+                            or not isinstance(item.get("app_sha256"), str)
+                            or not re.fullmatch(r"[0-9a-f]{64}", item["app_sha256"])):
+                        raise ValueError("Invalid OTA application metadata")
+                else:
+                    item = {**item, "layout": "legacy", "app_size": 0, "app_sha256": None}
                 self.firmware.append(item)
 
     def upload_firmware(self, version, data):
         if not isinstance(version, str) or not VERSION_RE.fullmatch(version):
             raise ValueError("Version: use 1-64 letters, digits, dots, underscores or hyphens.")
-        validate_firmware(data)
+        metadata = validate_firmware(data)
         if any(item["version"].casefold() == version.casefold() for item in self.firmware):
             raise ValueError("That firmware version already exists.")
         if shutil.disk_usage(FIRMWARE_DIR).free < FIRMWARE_SIZE + DISK_RESERVE:
@@ -323,7 +399,7 @@ class Radio:
         temp = FIRMWARE_DIR / (".upload-" + ident + ".tmp")
         item = {"id": ident, "version": version, "size": len(data),
                 "sha256": hashlib.sha256(data).hexdigest(),
-                "uploaded": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+                "uploaded": datetime.now(timezone.utc).isoformat(timespec="seconds"), **metadata}
         records = self.firmware + [item]
         try:
             with temp.open("xb") as file:
@@ -702,6 +778,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_GET(self):
+        app_prefix = "/api/firmware/app/download/"
+        if self.path.startswith(app_prefix):
+            return self.download_firmware(self.path[len(app_prefix):], application=True)
         prefix = "/api/firmware/download/"
         if self.path.startswith(prefix):
             return self.download_firmware(self.path[len(prefix):])
@@ -711,7 +790,7 @@ class Handler(BaseHTTPRequestHandler):
             result = self.server.radio.state()
         self.reply(200, result)
 
-    def download_firmware(self, ident):
+    def download_firmware(self, ident, application=False):
         if not ID_RE.fullmatch(ident):
             return self.reply(404, {"error": "Not found."})
         try:
@@ -720,13 +799,20 @@ class Handler(BaseHTTPRequestHandler):
                 data = (FIRMWARE_DIR / (ident + ".bin")).read_bytes()
                 if len(data) != FIRMWARE_SIZE or hashlib.sha256(data).hexdigest() != item["sha256"]:
                     return self.reply(500, {"error": "Stored firmware failed integrity check."})
+                if application:
+                    if item.get("layout") != "ota":
+                        return self.reply(404, {"error": "This version has no OTA application."})
+                    data = data[OTA_APP_OFFSET:OTA_APP_OFFSET+item["app_size"]]
+                    if hashlib.sha256(data).hexdigest() != item["app_sha256"]:
+                        return self.reply(500, {"error": "Stored application failed integrity check."})
         except (ValueError, FileNotFoundError):
             return self.reply(404, {"error": "Firmware not found."})
         except OSError:
             return self.reply(500, {"error": "Cannot read firmware."})
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Disposition", f'attachment; filename="esp-radio-{item["version"]}.bin"')
+        suffix = "-ota" if application else ""
+        self.send_header("Content-Disposition", f'attachment; filename="esp-radio-{item["version"]}{suffix}.bin"')
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")

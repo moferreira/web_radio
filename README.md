@@ -100,14 +100,20 @@ changing the server-side port does not reconfigure the device.
 ## ESP firmware distribution
 
 Upload Firmware accepts a complete 4 MiB flash image for the original ESP32
-and this project's fixed partition layout. Give it a version identifier
-(e.g. the firmware Git commit). Multiple versions can coexist. Download
-Firmware provides the original bytes and the UI displays SHA-256. A version
-label is supplied by the uploader, not inferred from the image. Uploads
-check image headers, partition layout, exact size and erased NVS/PHY;
-these are structural checks, not a signature or proof that firmware boots.
-Use only trusted build outputs. No flash dumps, application-only binaries,
-ESP32-S3 binaries or automatic/OTA flashing.
+with either the legacy single-slot partition layout or the new dual-slot
+OTA layout. Give it a version identifier (e.g. the firmware Git commit).
+Multiple versions coexist, including previously uploaded images.
+Download Full Firmware (USB) provides the original bytes and SHA-256.
+For the OTA layout, the server also extracts the exact application
+binary using the ESP image segment lengths, padded checksum and appended
+SHA-256, checks the project and compatibility marker, and verifies that
+the rest of the slot is blank. Download Application (OTA) supplies that
+binary, with its own SHA-256 and embedded application version in the UI.
+No second upload is required. Only the full image is stored on disk.
+Legacy images remain USB-only. The version label is supplied by the uploader.
+These are structural/integrity checks, not publisher authentication or
+proof that the firmware boots. Use only trusted unsigned build outputs,
+not flash dumps, ESP32-S3 or signed/encrypted images.
 
 On the workstation with ESP-IDF 5.5 configured, in esp-radio-transmitter:
 
@@ -126,9 +132,14 @@ esptool.py --chip esp32 -p /dev/ttyUSB0 write_flash 0x0 esp-radio-VERSION.bin
 
 **Full-image flashing erases all previous Wi-Fi/Bluetooth configuration.**
 It is intended for new devices or a deliberate clean installation. Reconfigure
-Wi-Fi and Bluetooth using the ESP setup pages afterward. Do not upload
-a read_flash dump, which may contain secrets. Flashing is done on the
-workstation with USB access, not by the media server.
+Wi-Fi and Bluetooth using the ESP setup pages afterward. To migrate an
+existing configured ESP to OTA while preserving NVS, use the ESP project's
+`idf.py flash` USB procedure instead of writing a merged full image.
+For an ESP already migrated, select Download Application (OTA) and upload
+the downloaded `-ota.bin` in Firmware Update on that ESP's own page.
+This preserves settings and the previous application slot. Do not upload
+a read_flash dump, which may contain secrets. The media server distributes
+files; it does not remotely initiate flashing.
 
 ## Configuration and data
 

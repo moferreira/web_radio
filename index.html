@@ -54,8 +54,9 @@ h2{font-size:20px;margin:18px 0 8px}
 #receiver-message,#firmware-message,#firmware-info{overflow-wrap:anywhere}
 #firmware-info{font-size:13px;color:#576573;white-space:pre-wrap}
 #firmware-form{margin-top:16px}
-#firmware-download{display:block;text-align:center;padding:12px;border:1px solid #17619c;border-radius:5px;color:#17619c;text-decoration:none}
-#firmware-download[hidden]{display:none}
+#firmware-download,#firmware-app-download{display:block;text-align:center;padding:12px;border:1px solid #17619c;border-radius:5px;color:#17619c;text-decoration:none}
+#firmware-download[hidden],#firmware-app-download[hidden]{display:none}
+#firmware-app-download{margin-top:8px}
 @media(max-width:480px){main{padding:16px}body{padding:12px 8px}.track-size{font-size:11px}}
 
 </style>
@@ -179,11 +180,12 @@ h2{font-size:20px;margin:18px 0 8px}
 </details>
 <details class="music">
 <summary>ESP Firmware</summary>
-<p class="hint">Store complete original ESP32 4 MiB flash images (bootloader, partition table and app). Build from source; never upload a flash dump containing credentials.</p>
+<p class="hint">Store a complete original ESP32 4 MiB flash image. OTA-capable builds also provide an automatically extracted and verified application binary. Never upload a flash dump containing credentials.</p>
 <label for="firmware-select" class="search-label">Stored version</label>
 <select id="firmware-select" disabled></select>
 <p id="firmware-info"></p>
-<a id="firmware-download" hidden>Download Firmware</a>
+<a id="firmware-download" hidden>Download Full Firmware (USB)</a>
+<a id="firmware-app-download" hidden>Download Application (OTA)</a>
 <div class="actions"><button type="button" id="firmware-delete" disabled>Delete Version</button></div>
 <form id="firmware-form">
 <label for="firmware-version">Firmware version</label>
@@ -193,7 +195,7 @@ h2{font-size:20px;margin:18px 0 8px}
 <div class="actions"><button type="submit" class="primary" id="firmware-upload" disabled>Upload Firmware</button></div>
 </form>
 <p id="firmware-message" role="status"></p>
-<p class="hint">Flash the downloaded image at address 0x0 on a compatible original ESP32 with 4 MiB flash. This erases saved Wi-Fi and Bluetooth settings. No remote flashing or OTA.</p>
+<p class="hint">Flash the downloaded image at address 0x0 on a compatible original ESP32 with 4 MiB flash. This erases saved Wi-Fi and Bluetooth settings. For an ESP already running the OTA layout, download the application and upload it on that ESP's Firmware Update page. OTA preserves saved settings.</p>
 </details>
 </main>
 <script>
@@ -392,14 +394,23 @@ $("receiver-editor").addEventListener("submit", async e => {
 });
 function firmwareDetails() {
   const item = state.firmware.find(f => f.id === $("firmware-select").value);
-  const link = $("firmware-download");
+  const link = $("firmware-download"), app = $("firmware-app-download");
   link.hidden = !item;
+  app.hidden = !item || item.layout !== "ota";
   if (item) {
     link.href = "/api/firmware/download/" + encodeURIComponent(item.id);
-    $("firmware-info").textContent = "Version: " + item.version + "\nSize: 4 MiB\nSHA-256: " + item.sha256 +
-      "\nUploaded: " + item.uploaded;
+    let info = "Version: " + item.version + "\nLayout: " +
+      (item.layout === "ota" ? "Dual-slot OTA" : "Legacy / USB only") +
+      "\nFull image: 4 MiB\nSHA-256: " + item.sha256 + "\nUploaded: " + item.uploaded;
+    if (item.layout === "ota") {
+      app.href = "/api/firmware/app/download/" + encodeURIComponent(item.id);
+      info += "\nApplication version: " + (item.app_version || "(not set)") +
+        "\nOTA application: " + item.app_size + " bytes\nOTA SHA-256: " + item.app_sha256;
+    } else app.removeAttribute("href");
+    $("firmware-info").textContent = info;
   } else {
     link.removeAttribute("href");
+    app.removeAttribute("href");
     $("firmware-info").textContent = "No firmware uploaded yet.";
   }
 }

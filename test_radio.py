@@ -239,6 +239,77 @@ class RadioTests(unittest.TestCase):
             struct.pack_into("<HBBII",data,0x8000+32*index,0x50aa,*entry)
         return bytes(data)
 
+    @staticmethod
+    def synthetic_ota_firmware():
+        header = bytearray(24)
+        header[0], header[1], header[23] = 0xe9, 1, 1
+        segment = bytearray(320)
+        struct.pack_into("<I", segment, 0, 0xabcd5432)
+        segment[16:16+len(b"test-build")] = b"test-build"
+        segment[48:48+len(b"esp_radio_transmitter")] = b"esp_radio_transmitter"
+        segment[256:256+len(radio.OTA_MARKER)] = radio.OTA_MARKER
+        app = bytes(header) + struct.pack("<II",0x3f400020,len(segment)) + bytes(segment)
+        checksum = 0xef
+        for value in segment:
+            checksum ^= value
+        app += b"\0" * (15 - len(app)%16) + bytes([checksum])
+        app += hashlib.sha256(app).digest()
+        data = bytearray(b"\xff" * radio.FIRMWARE_SIZE)
+        data[0x1000:0x1002] = b"\xe9\x01"
+        data[0x100c:0x100e] = b"\0\0"
+        entries = [(1,2,0x9000,0x6000),(1,1,0xf000,0x1000),(1,0,0x10000,0x2000),
+                   (0,0x10,0x20000,0x1f0000),(0,0x11,0x210000,0x1f0000)]
+        for index, entry in enumerate(entries):
+            struct.pack_into("<HBBII",data,0x8000+32*index,0x50aa,*entry)
+        data[radio.OTA_APP_OFFSET:radio.OTA_APP_OFFSET+len(app)] = app
+        return bytes(data), app
+
+    def test_ota_firmware_extraction_and_persistence(self):
+        full, app = self.synthetic_ota_firmware()
+        self.app.upload_firmware("ota-test",full)
+        item = self.app.firmware[0]
+        self.assertEqual(item["layout"],"ota")
+        self.assertEqual(item["app_size"],len(app))
+        self.assertEqual(item["app_sha256"],hashlib.sha256(app).hexdigest())
+        self.assertEqual(item["app_version"],"test-build")
+        self.assertEqual(radio.ota_application(full),app)
+        self.assertEqual(radio.Radio().firmware,[item])
+        for pos in (0x10000,0x210000,radio.OTA_APP_OFFSET+288,
+                    radio.OTA_APP_OFFSET+len(app)-1,radio.OTA_APP_OFFSET+len(app)):
+            bad = bytearray(full)
+            bad[pos] ^= 1
+            with self.assertRaises(ValueError):
+                radio.validate_firmware(bytes(bad))
+
+    def test_legacy_firmware_metadata_upgrade(self):
+        self.app.upload_firmware("legacy",self.synthetic_firmware())
+        records = json.loads(radio.FIRMWARE_FILE.read_text())
+        for key in ("layout","app_size","app_sha256"):
+            records[0].pop(key)
+        radio.atomic_json(radio.FIRMWARE_FILE,records)
+        item = radio.Radio().firmware[0]
+        self.assertEqual(item["layout"],"legacy")
+        self.assertEqual(item["app_size"],0)
+
+    def test_ota_application_download(self):
+        server = radio.ThreadingHTTPServer(("127.0.0.1",0),radio.Handler)
+        server.radio = self.app
+        thread = threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}/api/firmware/app/download/"
+        full, app = self.synthetic_ota_firmware()
+        self.app.upload_firmware("ota-test",full)
+        ident = self.app.firmware[-1]["id"]
+        with urlopen(base+ident,timeout=10) as response:
+            self.assertEqual(response.read(),app)
+            self.assertIn("esp-radio-ota-test-ota.bin",response.headers["Content-Disposition"])
+        self.app.upload_firmware("old",self.synthetic_firmware())
+        with self.assertRaises(HTTPError) as err:
+            urlopen(base+self.app.firmware[-1]["id"],timeout=3)
+        self.assertEqual(err.exception.code,404)
+
     def test_firmware_storage_and_checks(self):
         data = self.synthetic_firmware()
         self.app.upload_firmware("a8708d6",data)
