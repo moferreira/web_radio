@@ -1,6 +1,6 @@
 # web_radio
 
-Minimal HTTP radio control page for VLC streaming to an ESP32.
+**Play Media** — minimal HTTP radio and playlist control for VLC streaming to an ESP32.
 Debian 13, Apache2, Python standard library and headless VLC.
 
 ## Install / update
@@ -22,8 +22,9 @@ user authentication. Anyone on the permitted LAN can control playback.
 The API token prevents ordinary cross-site form requests, not access by
 other LAN users. Only trusted radio URLs should be entered.
 
-The first run adds Radio Comercial as an example. Use Add, Edit, Delete,
-Play and Stop. Select one radio at a time. Switching radios stops the
+The first run adds Radio Comercial as an example. Use Add Radio, Edit,
+Delete, Play and Stop. The main list contains radios and saved playlists.
+Select one media entry at a time. Switching radios stops the
 previous VLC process. Editing or deleting the playing station stops it.
 Closing the browser does not stop playback. The PLAYING indicator means
 that the VLC process is running, not that the ESP speaker is connected.
@@ -41,8 +42,7 @@ Codec support depends on the installed VLC build. Only upload trusted media.
 Select tracks with checkboxes, then Play Selected, or choose Play All.
 The playlist uses library/upload order by default. Shuffle randomizes
 the order once at start; Repeat loops that playlist. Expand Playlist order
-to see the submitted playback order. The library persists; individual named
-playlists are not saved separately. Next requests the
+to see the submitted playback order. Next requests the
 next item using VLC's private Unix control socket. Stop stops radio or
 music. Radio and music are mutually exclusive. Delete Selected permanently
 removes selected music files; if any are in the active playlist, playback
@@ -61,12 +61,35 @@ still occur. When changing from one source/session to another, the service
 waits for the ESP's two-second RTP source-lock timeout before starting
 the next process. Verify transitions on the actual ESP32.
 
+## Saved playlists
+
+Use Search in Music Library to filter filenames (case- and accent-insensitive).
+Selections survive changing the search; Select visible affects only matching
+files. Clear selection clears every selection. The count also shows selected
+files outside the filter. Play All still plays the entire library.
+
+Select the tracks and click Add to Playlist. Create a named playlist or append
+to an existing one. The new or updated playlist appears in the main list.
+Tracks are appended in library order without duplicates. Edit a playlist to
+rename it, reorder tracks with the arrows, remove references, or append files
+selected in Music Library. Save applies the changes; Cancel discards them.
+Editing an active playlist does not change the running VLC queue; Play again
+to use the updated order. Deleting a playing playlist stops it, but never
+deletes media. Deleting library files removes their references from all
+playlists. Empty playlists remain available for editing, but cannot be played.
+Shuffle and Repeat are selected when starting playback, not saved per playlist.
+
+Named playlists store only track IDs in playlists.json, not copies of media.
+Existing radios.json, music.json and the original media files are unchanged
+by the upgrade. The playlists catalog is created on the first save.
+
 ## Configuration and data
 
 - /etc/web_radio.conf: destination IPv4 and UDP port (defaults to
   192.168.1.104:5004). Edit and run systemctl restart web_radio.
 - /var/lib/web_radio/radios.json: saved stations; kept across deployments.
 - /var/lib/web_radio/music.json: music catalog; kept across deployments.
+- /var/lib/web_radio/playlists.json: named playlists; kept across deployments.
 - /var/lib/web_radio/music/: original media files; kept across deployments.
 - /var/www/html/index.html: public page, copied from the repository.
 - /opt/web_radio/radio.py: Python backend.

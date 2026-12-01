@@ -21,6 +21,7 @@ class RadioTests(unittest.TestCase):
                                     STATIONS_FILE=root / "radios.json",
                                     MUSIC_DIR=root / "music",
                                     MUSIC_FILE=root / "music.json",
+                                    PLAYLISTS_FILE=root / "playlists.json",
                                     PLAYLIST_FILE=root / "current.m3u8",
                                     RC_SOCKET=root / "vlc.sock")
         self.paths.start()
@@ -120,6 +121,64 @@ class RadioTests(unittest.TestCase):
         self.app.next_track()
         connection.connect.assert_called_once_with(str(radio.RC_SOCKET))
         connection.sendall.assert_called_once_with(b"next\n")
+
+    def test_saved_playlist_lifecycle_and_order(self):
+        a, b, c = [self.upload(name) for name in ("a.mp3", "b.mp3", "c.mp4")]
+        self.app.action({"action":"create_playlist","name":"Gym","ids":[b["id"],a["id"]]})
+        item = self.app.playlists[0]
+        self.assertEqual(radio.Radio().playlists, [item])
+        self.app.action({"action":"append_playlist","id":item["id"],"ids":[a["id"],c["id"]]})
+        updated = self.app.playlists[0]
+        self.assertEqual(updated["ids"], [b["id"],a["id"],c["id"]])
+        with self.assertRaises(ValueError):
+            self.app.action({"action":"edit_playlist","id":item["id"],"name":"Stale",
+                             "ids":[], "original":item})
+        self.app.action({"action":"edit_playlist","id":item["id"],"name":"Gym Mix",
+                         "ids":[c["id"],b["id"]], "original":updated})
+        self.assertEqual(radio.Radio().playlists[0]["ids"], [c["id"],b["id"]])
+        self.assertEqual(radio.Radio().playlists[0]["name"], "Gym Mix")
+        self.app.action({"action":"delete_playlist","id":item["id"]})
+        self.assertEqual(radio.Radio().playlists, [])
+        self.assertEqual(len(radio.Radio().music), 3)
+        self.assertTrue(all((radio.MUSIC_DIR / i["file"]).exists() for i in (a,b,c)))
+
+    def test_music_delete_removes_references_everywhere(self):
+        a, b = [self.upload(name) for name in ("a.mp3","b.mp3")]
+        self.app.create_playlist("One",[a["id"],b["id"]])
+        self.app.create_playlist("Two",[a["id"]])
+        self.app.delete_music([a["id"]])
+        loaded = radio.Radio()
+        self.assertEqual([p["ids"] for p in loaded.playlists], [[b["id"]],[]])
+        self.assertEqual(loaded.music, [b])
+        self.assertFalse((radio.MUSIC_DIR / a["file"]).exists())
+        self.assertTrue((radio.MUSIC_DIR / b["file"]).exists())
+
+    def test_saved_playlist_validation(self):
+        a = self.upload()
+        self.app.create_playlist("Rock",[a["id"]])
+        for name, ids in (("rock",[a["id"]]), (" ",[a["id"]]), ("Empty",[]),
+                          ("Unknown",["missing"]), ("Duplicate",[a["id"],a["id"]])):
+            with self.assertRaises(ValueError):
+                self.app.create_playlist(name,ids)
+        self.assertEqual(len(self.app.playlists),1)
+
+    @patch("radio.subprocess.Popen")
+    def test_saved_playlist_reuses_existing_vlc_path(self, popen):
+        process = MagicMock()
+        process.poll.return_value = None
+        popen.return_value = process
+        a, b = [self.upload(name) for name in ("a.mp3","b.mp4")]
+        self.app.create_playlist("Mix",[b["id"],a["id"]])
+        ident = self.app.playlists[0]["id"]
+        result = self.app.action({"action":"play_playlist","id":ident,"repeat":True})
+        self.assertEqual(result["playing_playlist"],ident)
+        self.assertEqual(result["queue"],[b["id"],a["id"]])
+        self.assertIn("--sout-keep",popen.call_args.args[0])
+        self.assertIn("--loop",popen.call_args.args[0])
+        self.app.delete_playlist(ident)
+        self.assertIsNone(self.app.current_playlist)
+        self.assertEqual(self.app.queue,[])
+        self.assertEqual(len(self.app.music),2)
 
     def test_invalid_playlist(self):
         with self.assertRaises(ValueError):

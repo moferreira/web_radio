@@ -21,6 +21,7 @@ STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/web_radio")).resolve()
 STATIONS_FILE = STATE_DIR / "radios.json"
 MUSIC_DIR = STATE_DIR / "music"
 MUSIC_FILE = STATE_DIR / "music.json"
+PLAYLISTS_FILE = STATE_DIR / "playlists.json"
 PLAYLIST_FILE = STATE_DIR / "current.m3u8"
 RC_SOCKET = STATE_DIR / "vlc.sock"
 MAX_UPLOAD = 1024 ** 3
@@ -81,6 +82,7 @@ class Radio:
         self.stations = []
         self.process = None
         self.current = None
+        self.current_playlist = None
         self.queue = []
         self.repeat = False
         self.shuffle = False
@@ -126,6 +128,107 @@ class Radio:
         else:
             self.save([{"id": uuid.uuid4().hex, "name": "Radio Comercial",
                         "url": "https://stream-icy.bauermedia.pt/comercial.aac"}])
+
+        self.playlists = []
+        if PLAYLISTS_FILE.exists():
+            records = json.loads(PLAYLISTS_FILE.read_text(encoding="utf-8"))
+            if not isinstance(records, list):
+                raise ValueError("Invalid playlists.json")
+            seen_ids, seen_names = set(), set()
+            valid_tracks = {item["id"] for item in self.music}
+            for item in records:
+                if not isinstance(item, dict):
+                    raise ValueError("Invalid playlist")
+                ident, name, ids = item["id"], item["name"], item["ids"]
+                name = self.playlist_name(name)
+                if (not isinstance(ident, str) or len(ident) != 32
+                        or any(c not in "0123456789abcdef" for c in ident)
+                        or ident in seen_ids or name.casefold() in seen_names
+                        or not isinstance(ids, list)
+                        or not all(isinstance(i, str) for i in ids)
+                        or len(set(ids)) != len(ids)):
+                    raise ValueError("Invalid or duplicate playlist")
+                seen_ids.add(ident)
+                seen_names.add(name.casefold())
+                kept = [i for i in ids if i in valid_tracks]
+                if len(kept) != len(ids):
+                    print(f"Playlist {name}: unavailable media references omitted", flush=True)
+                self.playlists.append({"id": ident, "name": name, "ids": kept})
+
+    @staticmethod
+    def playlist_name(name):
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
+            raise ValueError("Enter a playlist name (1-120 characters).")
+        name = name.strip()
+        if any(ord(c) < 32 or ord(c) == 127 for c in name):
+            raise ValueError("Invalid playlist name.")
+        return name
+
+    def playlist_ids(self, ids, allow_empty=False):
+        if (not isinstance(ids, list) or (not ids and not allow_empty)
+                or not all(isinstance(i, str) for i in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError("Select distinct music files.")
+        valid = {item["id"] for item in self.music}
+        if any(i not in valid for i in ids):
+            raise ValueError("A music file no longer exists. Refresh and retry.")
+        return list(ids)
+
+    def find_playlist(self, ident):
+        for item in self.playlists:
+            if item["id"] == ident:
+                return item
+        raise ValueError("Select an existing playlist.")
+
+    def save_playlists(self, records):
+        atomic_json(PLAYLISTS_FILE, records)
+        self.playlists = records
+
+    def check_playlist_name(self, name, ident=None):
+        name = self.playlist_name(name)
+        if any(p["id"] != ident and p["name"].casefold() == name.casefold()
+               for p in self.playlists):
+            raise ValueError("A playlist with that name already exists.")
+        return name
+
+    def create_playlist(self, name, ids):
+        name = self.check_playlist_name(name)
+        ids = self.playlist_ids(ids)
+        self.save_playlists(self.playlists + [
+            {"id": uuid.uuid4().hex, "name": name, "ids": ids}
+        ])
+
+    def edit_playlist(self, ident, name, ids, original):
+        item = self.find_playlist(ident)
+        # Prevent a stale browser from overwriting a more recent edit.
+        if original != item:
+            raise ValueError("Playlist changed. Refresh and open it again.")
+        name = self.check_playlist_name(name, ident)
+        ids = self.playlist_ids(ids, allow_empty=True)
+        self.save_playlists([
+            {"id": ident, "name": name, "ids": ids} if p["id"] == ident else p
+            for p in self.playlists
+        ])
+
+    def append_playlist(self, ident, ids):
+        item = self.find_playlist(ident)
+        ids = self.playlist_ids(ids)
+        merged = list(dict.fromkeys(item["ids"] + ids))
+        self.save_playlists([
+            {**p, "ids": merged} if p["id"] == ident else p
+            for p in self.playlists
+        ])
+
+    def delete_playlist(self, ident):
+        self.find_playlist(ident)
+        self.save_playlists([p for p in self.playlists if p["id"] != ident])
+        if self.current_playlist == ident:
+            self.stop()
+
+    def play_playlist(self, ident, shuffle=False, repeat=False):
+        item = self.find_playlist(ident)
+        self.play_music(item["ids"], shuffle, repeat)
+        self.current_playlist = ident
 
     def save(self, stations):
         atomic_json(STATIONS_FILE, stations)
@@ -190,6 +293,7 @@ class Radio:
             print(f"VLC exited: {self.process.returncode}", flush=True)
             self.process = None
             self.current = None
+            self.current_playlist = None
             self.queue = []
             self.repeat = self.shuffle = False
             self.stopped_at = time.monotonic()
@@ -208,6 +312,7 @@ class Radio:
             self.process = None
             self.stopped_at = time.monotonic()
         self.current = None
+        self.current_playlist = None
         self.queue = []
         self.repeat = self.shuffle = False
         RC_SOCKET.unlink(missing_ok=True)
@@ -312,6 +417,11 @@ class Radio:
         tracks = [self.find_music(ident) for ident in ids]
         if ids.intersection(self.queue):
             self.stop()
+        # Remove playlist references before removing catalog entries or files.
+        updated = [{**p, "ids": [i for i in p["ids"] if i not in ids]}
+                   for p in self.playlists]
+        if updated != self.playlists:
+            self.save_playlists(updated)
         self.save_music([item for item in self.music if item["id"] not in ids])
         for item in tracks:
             (MUSIC_DIR / item["file"]).unlink(missing_ok=True)
@@ -319,6 +429,7 @@ class Radio:
     def state(self):
         self.reap()
         return {"stations": self.stations, "playing": self.current,
+                "playlists": self.playlists, "playing_playlist": self.current_playlist,
                 "music": [{k: item[k] for k in ("id", "name", "size")} for item in self.music],
                 "queue": self.queue, "repeat": self.repeat, "shuffle": self.shuffle,
                 "max_upload": MAX_UPLOAD,
@@ -345,6 +456,16 @@ class Radio:
                 self.stop()
         elif action == "play":
             self.play(station_id)
+        elif action == "create_playlist":
+            self.create_playlist(data.get("name"), data.get("ids"))
+        elif action == "edit_playlist":
+            self.edit_playlist(station_id, data.get("name"), data.get("ids"), data.get("original"))
+        elif action == "append_playlist":
+            self.append_playlist(station_id, data.get("ids"))
+        elif action == "delete_playlist":
+            self.delete_playlist(station_id)
+        elif action == "play_playlist":
+            self.play_playlist(station_id, data.get("shuffle", False), data.get("repeat", False))
         elif action == "play_music":
             self.play_music(data.get("ids"), data.get("shuffle", False), data.get("repeat", False))
         elif action == "delete_music":

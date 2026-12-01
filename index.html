@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Web Radio</title>
+<title>Play Media</title>
 <link rel="icon" href="data:,">
 <style>
 *{box-sizing:border-box}
@@ -23,12 +23,14 @@ button{flex:1;min-width:80px;border:1px solid #aeb8c2;background:#f5f7f9;color:#
 button.primary{background:#17619c;color:white;border-color:#17619c}
 button.stop{background:#fff;color:#a52e32;border-color:#c5a6a7}
 button:disabled{opacity:.45;cursor:default}
-#editor{margin-top:20px;border-top:1px solid #d5dce2;padding-top:12px}
-#editor label{display:block;margin:12px 0 4px}
-#editor input{width:100%;font:inherit;padding:10px;border:1px solid #aeb8c2;border-radius:4px}
+#editor,#playlist-editor,#add-playlist-form{margin-top:20px;border-top:1px solid #d5dce2;padding-top:12px}
+#editor label,#playlist-editor label,#add-playlist-form label,.search-label{display:block;margin:12px 0 4px}
+#editor input,#playlist-editor input,#add-playlist-form input,#playlist-target,#music-search{width:100%;font:inherit;padding:10px;border:1px solid #aeb8c2;border-radius:4px}
 #message{min-height:24px;overflow-wrap:anywhere}
 .error{color:#a52e32}
-section.music{margin-top:24px;padding-top:12px;border-top:1px solid #d5dce2}
+details.music{margin-top:24px;padding-top:18px;border-top:1px solid #d5dce2}
+details.music>summary{font-size:20px;font-weight:600;cursor:pointer;margin-bottom:12px}
+#stations{max-height:360px;overflow:auto}
 #music{max-height:360px;overflow:auto}
 #music li label{align-items:flex-start}
 .track-size{font-size:12px;color:#576573;white-space:nowrap}
@@ -39,24 +41,44 @@ section.music{margin-top:24px;padding-top:12px;border-top:1px solid #d5dce2}
 #queue-details{margin-top:12px;color:#576573;overflow-wrap:anywhere}
 #queue-details ol{padding-left:24px;margin:8px 0;max-height:160px;overflow:auto}
 h2{font-size:20px;margin:18px 0 8px}
+.hint{font-size:13px;color:#576573}
+#playlist-tracks{padding-left:26px;max-height:400px;overflow:auto}
+#playlist-tracks li{padding:9px 0;border-bottom:1px solid #d5dce2;overflow-wrap:anywhere}
+.track-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.track-row .track-label{flex:1;min-width:120px}
+.track-row button{flex:0 0 auto;min-width:42px;padding:8px;font-size:14px}
+#clear-selection{flex:0 1 auto;padding:7px 10px;font-size:14px}
+#music-search{margin:4px 0 8px}
+#selection-count{display:block}
+#playlist-message{color:#a52e32;overflow-wrap:anywhere}
+@media(max-width:480px){main{padding:16px}body{padding:12px 8px}.track-size{font-size:11px}}
+
 </style>
 </head>
 <body>
 <main>
-<h1>Web Radio</h1>
+<h1>Play Media</h1>
 <small>ESP destination: <span id="destination">—</span></small>
-<h2>Internet Radio</h2>
-<ul id="stations" aria-label="Radio stations"></ul>
+<h2>Radios &amp; Playlists</h2>
+<ul id="stations" aria-label="Radios and playlists"></ul>
 <div class="actions">
 <button type="button" class="primary" id="play" disabled>Play</button>
 <button type="button" class="stop" id="stop" disabled>Stop</button>
+<button type="button" id="next" disabled>Next</button>
 </div>
 <div class="actions">
-<button type="button" id="add" disabled>Add</button>
+<button type="button" id="add" disabled>Add Radio</button>
 <button type="button" id="edit" disabled>Edit</button>
 <button type="button" id="delete" disabled>Delete</button>
 </div>
+<div class="options">
+<label><input type="checkbox" id="shuffle"> Shuffle</label>
+<label><input type="checkbox" id="repeat"> Repeat playlist</label>
+</div>
 <p id="message" role="status">Loading...</p>
+<small id="queue-status"></small>
+<details id="queue-details" hidden><summary>Playlist order</summary><ol id="queue-list"></ol></details>
+<div class="actions"><button type="button" id="refresh" disabled>Refresh</button></div>
 <form id="editor" hidden>
 <h2 id="editor-title">Add radio</h2>
 <label for="name">Radio name</label>
@@ -68,48 +90,101 @@ h2{font-size:20px;margin:18px 0 8px}
 <button id="cancel" type="button">Cancel</button>
 </div>
 </form>
-<section class="music">
-<h2>Music Library</h2>
+<form id="playlist-editor" hidden>
+<h2>Edit Playlist</h2>
+<label for="playlist-name">Playlist name</label>
+<input id="playlist-name" maxlength="120" required>
+<p class="hint">Use the arrows to change the order. Remove only removes a reference, not the file.</p>
+<ol id="playlist-tracks"></ol>
+<div class="actions">
+<button type="button" id="append-draft">Add Selected from Library</button>
+</div>
+<p id="playlist-message" role="status"></p>
+<div class="actions">
+<button type="submit" class="primary" id="playlist-save">Save</button>
+<button type="button" id="playlist-cancel">Cancel</button>
+</div>
+</form>
+<details class="music" id="library" open>
+<summary>Music Library</summary>
 <small>Upload audio or video files. Only audio is streamed.</small>
 <div class="actions">
 <button type="button" id="upload" disabled>Upload Music</button>
+<button type="button" id="add-to-playlist" disabled>Add to Playlist</button>
 <button type="button" id="music-delete" disabled>Delete Selected</button>
 </div>
 <input type="file" id="music-files" accept="audio/*,video/*,.flac,.opus,.mkv,.m4a,.wma,.ts,.m2ts,.aiff,.ac3,.ogg" multiple hidden>
 <progress id="upload-progress" max="100" value="0" hidden></progress>
 <p id="music-message" role="status"></p>
-<div class="options">
-<label><input type="checkbox" id="select-all"> Select all</label>
-<label><input type="checkbox" id="shuffle"> Shuffle</label>
-<label><input type="checkbox" id="repeat"> Repeat playlist</label>
+<form id="add-playlist-form" hidden>
+<h2>Add to Playlist</h2>
+<p id="add-playlist-count"></p>
+<label for="playlist-target">Destination</label>
+<select id="playlist-target"></select>
+<div id="new-playlist-field">
+<label for="new-playlist-name">New playlist name</label>
+<input id="new-playlist-name" maxlength="120" required>
 </div>
+<div class="actions">
+<button type="submit" class="primary" id="add-playlist-save">Save</button>
+<button type="button" id="add-playlist-cancel">Cancel</button>
+</div>
+</form>
+<label for="music-search" class="search-label">Search</label>
+<input type="search" id="music-search" placeholder="Search filenames..." autocomplete="off">
+<div class="options">
+<label><input type="checkbox" id="select-all"> Select visible</label>
+<button type="button" id="clear-selection" disabled>Clear selection</button>
+</div>
+<small id="selection-count"></small>
 <ul id="music" aria-label="Music library"></ul>
 <div class="actions">
 <button type="button" class="primary" id="music-play" disabled>Play Selected</button>
 <button type="button" class="primary" id="music-all" disabled>Play All</button>
 </div>
 <div class="actions">
-<button type="button" id="next" disabled>Next</button>
 <button type="button" class="stop" id="music-stop" disabled>Stop</button>
-<button type="button" id="refresh" disabled>Refresh</button>
 </div>
-<small id="queue-status"></small>
-<details id="queue-details" hidden><summary>Playlist order</summary><ol id="queue-list"></ol></details>
-</section>
+</details>
 </main>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
 let state = null, selected = null, editing = null, busy = false;
+let playlistDraft = null, addDraft = null;
 const musicSelected = new Set();
 let uploadBusy = false;
 function message(text, error=false) {
   $("message").textContent = text;
   $("message").classList.toggle("error", error);
 }
+function mediaItems() {
+  return [
+    ...state.stations.map(s => ({...s, type:"radio", key:"radio:"+s.id})),
+    ...state.playlists.map(p => ({...p, type:"playlist", key:"playlist:"+p.id}))
+  ];
+}
+function chosenMedia() {
+  return state && mediaItems().find(item => item.key === selected);
+}
+function activeMediaKey() {
+  return state.playing ? "radio:"+state.playing :
+         state.playing_playlist ? "playlist:"+state.playing_playlist : null;
+}
+function visibleMusic() {
+  const query = $("music-search").value.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().trim();
+  return state.music.filter(t => t.name.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().includes(query));
+}
+function selectedTrackIds() {
+  return state.music.filter(t => musicSelected.has(t.id)).map(t => t.id);
+}
 function controls() {
   const available = !!state && !busy;
-  for (const id of ["play","edit","delete"]) $(id).disabled = !available || !selected;
+  const chosen = chosenMedia();
+  const editingPlaylist = !!playlistDraft;
+  const addingPlaylist = !!addDraft;
+  for (const id of ["edit","delete"]) $(id).disabled = !available || !chosen;
+  $("play").disabled = !available || !chosen || (chosen.type === "playlist" && !chosen.ids.length);
   $("stop").disabled = !available || !(state.playing || state.queue.length);
   $("add").disabled = !available;
   $("save").disabled = !available;
@@ -117,21 +192,31 @@ function controls() {
   $("music-delete").disabled = !available || !musicSelected.size;
   $("music-play").disabled = !available || !musicSelected.size;
   $("music-all").disabled = !available || !state.music.length;
-  $("select-all").disabled = !available || !state.music.length;
+  $("select-all").disabled = !available || !visibleMusic().length;
+  $("music-search").disabled = !state;
+  $("clear-selection").disabled = !available || !musicSelected.size;
+  $("add-to-playlist").disabled = !available || !musicSelected.size;
+  $("append-draft").disabled = !available || !editingPlaylist || !musicSelected.size;
+  $("playlist-save").disabled = !available || !editingPlaylist;
+  $("add-playlist-save").disabled = !available || !addingPlaylist;
+  $("playlist-target").disabled = !available;
+  for (const id of ["cancel","playlist-cancel","add-playlist-cancel"]) $(id).disabled = busy;
+  for (const button of $("playlist-tracks").querySelectorAll("button")) button.disabled = busy || button.dataset.boundary === "1";
   $("next").disabled = !available || !state.queue.length;
   $("music-stop").disabled = !available || !(state.playing || state.queue.length);
   $("refresh").disabled = !available;
 }
 function render() {
-  const stations = state.stations;
-  if (!stations.some(s => s.id === selected)) selected = state.playing || null;
+  const stations = mediaItems();
+  const activeKey = activeMediaKey();
+  if (!stations.some(s => s.key === selected)) selected = activeKey || null;
   $("destination").textContent = state.destination;
   const list = $("stations");
   list.replaceChildren();
   if (!stations.length) {
     const li = document.createElement("li");
     li.className = "empty";
-    li.textContent = "No radio stations. Use Add to create one.";
+    li.textContent = "No radios or playlists. Add a radio or create a playlist from the library.";
     list.append(li);
   }
   for (const station of stations) {
@@ -140,13 +225,18 @@ function render() {
     const radio = document.createElement("input");
     radio.type = "radio";
     radio.name = "station";
-    radio.checked = station.id === selected;
-    radio.addEventListener("change", () => { selected = station.id; controls(); });
+    radio.checked = station.key === selected;
+    radio.addEventListener("change", () => { selected = station.key; controls(); });
     const name = document.createElement("span");
     name.className = "station-name";
     name.textContent = station.name;
     label.append(radio, name);
-    if (station.id === state.playing) {
+    if (station.type === "playlist") {
+      const count = document.createElement("small");
+      count.textContent = station.ids.length + (station.ids.length === 1 ? " track" : " tracks");
+      label.append(count);
+    }
+    if (station.key === activeKey) {
       const badge = document.createElement("span");
       badge.className = "playing";
       badge.textContent = "PLAYING";
@@ -155,7 +245,7 @@ function render() {
     li.append(label);
     list.append(li);
   }
-  const active = stations.find(s => s.id === state.playing);
+  const active = stations.find(s => s.key === activeKey);
   message(active ? "VLC running: " + active.name :
           state.queue.length ? "Music playlist running." : "Stopped.");
   renderMusic();
@@ -174,14 +264,15 @@ function renderMusic() {
   const valid = new Set(state.music.map(t => t.id));
   for (const id of musicSelected) if (!valid.has(id)) musicSelected.delete(id);
   const list = $("music");
+  const visible = visibleMusic();
   list.replaceChildren();
-  if (!state.music.length) {
+  if (!visible.length) {
     const li = document.createElement("li");
     li.className = "empty";
-    li.textContent = "No music files. Use Upload Music.";
+    li.textContent = state.music.length ? "No matching files." : "No music files. Use Upload Music.";
     list.append(li);
   }
-  for (const track of state.music) {
+  for (const track of visible) {
     const li = document.createElement("li");
     const label = document.createElement("label");
     const checkbox = document.createElement("input");
@@ -220,8 +311,13 @@ function renderMusic() {
   }
 }
 function updateSelectAll() {
-  $("select-all").checked = state.music.length > 0 && musicSelected.size === state.music.length;
-  $("select-all").indeterminate = musicSelected.size > 0 && musicSelected.size < state.music.length;
+  const visible = visibleMusic();
+  const count = visible.filter(t => musicSelected.has(t.id)).length;
+  $("select-all").checked = visible.length > 0 && count === visible.length;
+  $("select-all").indeterminate = count > 0 && count < visible.length;
+  $("selection-count").textContent = visible.length + "/" + state.music.length +
+    " files shown · " + musicSelected.size + " selected" +
+    (musicSelected.size > count ? " (" + (musicSelected.size-count) + " outside search)" : "");
 }
 async function request(path, data) {
   const options = {cache:"no-store"};
@@ -248,17 +344,32 @@ async function act(data, musicAction=false) {
     return false;
   } finally { busy = false; controls(); }
 }
+function closeEditors() {
+  $("editor").hidden = true;
+  $("playlist-editor").hidden = true;
+  $("add-playlist-form").hidden = true;
+  editing = null;
+  playlistDraft = null;
+  addDraft = null;
+}
 function openEditor(station) {
+  closeEditors();
   editing = station ? station.id : null;
   $("editor-title").textContent = station ? "Edit radio" : "Add radio";
   $("name").value = station ? station.name : "";
   $("url").value = station ? station.url : "";
   $("editor").hidden = false;
   $("name").focus();
+  controls();
 }
 $("add").addEventListener("click", () => openEditor(null));
-$("edit").addEventListener("click", () => openEditor(state.stations.find(s => s.id === selected)));
-$("cancel").addEventListener("click", () => { $("editor").hidden = true; editing = null; });
+$("edit").addEventListener("click", () => {
+  const item = chosenMedia();
+  if (!item) return;
+  if (item.type === "radio") openEditor(item);
+  else openPlaylistEditor(item);
+});
+$("cancel").addEventListener("click", () => { closeEditors(); controls(); });
 $("editor").addEventListener("submit", async e => {
   e.preventDefault();
   if (await act({action:editing ? "edit" : "add", id:editing, name:$("name").value, url:$("url").value})) {
@@ -267,19 +378,136 @@ $("editor").addEventListener("submit", async e => {
   }
 });
 $("delete").addEventListener("click", async () => {
-  const station = state.stations.find(s => s.id === selected);
-  if (station && confirm("Delete " + station.name + "?")) {
-    if (await act({action:"delete",id:selected})) $("editor").hidden = true;
+  const item = chosenMedia();
+  if (!item) return;
+  const playlist = item.type === "playlist";
+  if (confirm("Delete " + item.name + "?" + (playlist ? " Music files will be kept." : ""))) {
+    if (await act({action:playlist ? "delete_playlist" : "delete",id:item.id})) {
+      closeEditors();
+      controls();
+    }
   }
 });
-$("play").addEventListener("click", () => act({action:"play",id:selected}));
+$("play").addEventListener("click", () => {
+  const item = chosenMedia();
+  if (!item) return;
+  if (item.type === "radio") return act({action:"play",id:item.id});
+  return act({action:"play_playlist",id:item.id,shuffle:$("shuffle").checked,repeat:$("repeat").checked});
+});
+function openPlaylistEditor(item) {
+  closeEditors();
+  playlistDraft = {
+    id:item.id, ids:[...item.ids],
+    original:{id:item.id,name:item.name,ids:[...item.ids]}
+  };
+  $("playlist-name").value = item.name;
+  $("playlist-message").textContent = "";
+  $("playlist-editor").hidden = false;
+  $("library").open = true;
+  renderPlaylistDraft();
+  $("playlist-name").focus();
+}
+function renderPlaylistDraft() {
+  const list = $("playlist-tracks");
+  list.replaceChildren();
+  if (!playlistDraft) return;
+  const names = new Map(state.music.map(t => [t.id,t.name]));
+  for (const [index,id] of playlistDraft.ids.entries()) {
+    const li = document.createElement("li");
+    const row = document.createElement("div");
+    row.className = "track-row";
+    const name = document.createElement("span");
+    name.className = "track-label";
+    name.textContent = names.get(id) || "(File unavailable)";
+    row.append(name);
+    for (const [label, title, direction] of [["↑","Move up",-1],["↓","Move down",1],["Remove","Remove from playlist",0]]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+      button.title = title;
+      button.setAttribute("aria-label", title + ": " + name.textContent);
+      const boundary = direction !== 0 && (index+direction < 0 || index+direction >= playlistDraft.ids.length);
+      button.dataset.boundary = boundary ? "1" : "0";
+      button.addEventListener("click", () => {
+        if (busy || boundary || !playlistDraft) return;
+        const ids = playlistDraft.ids;
+        if (!direction) ids.splice(index,1);
+        else [ids[index],ids[index+direction]] = [ids[index+direction],ids[index]];
+        renderPlaylistDraft();
+      });
+      row.append(button);
+    }
+    li.append(row);
+    list.append(li);
+  }
+  controls();
+}
+$("append-draft").addEventListener("click", () => {
+  if (!playlistDraft) return;
+  playlistDraft.ids = [...new Set([...playlistDraft.ids,...selectedTrackIds()])];
+  renderPlaylistDraft();
+});
+$("playlist-cancel").addEventListener("click", () => { closeEditors(); controls(); });
+$("playlist-editor").addEventListener("submit", async e => {
+  e.preventDefault();
+  if (!playlistDraft || busy) return;
+  if (await act({action:"edit_playlist",id:playlistDraft.id,name:$("playlist-name").value,
+                 ids:playlistDraft.ids,original:playlistDraft.original})) {
+    closeEditors();
+    controls();
+  } else {
+    $("playlist-message").textContent = $("message").textContent;
+  }
+});
+function updatePlaylistTarget() {
+  const isNew = !$("playlist-target").value;
+  $("new-playlist-field").hidden = !isNew;
+  $("new-playlist-name").required = isNew;
+}
+$("add-to-playlist").addEventListener("click", () => {
+  const ids = selectedTrackIds();
+  if (!ids.length) return;
+  closeEditors();
+  addDraft = ids;
+  $("add-playlist-count").textContent = ids.length + " selected files";
+  const target = $("playlist-target");
+  target.replaceChildren(new Option("Create new playlist",""));
+  for (const p of state.playlists) target.add(new Option(p.name,p.id));
+  $("new-playlist-name").value = "";
+  $("add-playlist-form").hidden = false;
+  updatePlaylistTarget();
+  controls();
+  target.focus();
+});
+$("playlist-target").addEventListener("change", updatePlaylistTarget);
+$("add-playlist-cancel").addEventListener("click", () => { closeEditors(); controls(); });
+$("add-playlist-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  if (!addDraft || busy) return;
+  const target = $("playlist-target").value;
+  const name = $("new-playlist-name").value.trim();
+  const data = target ? {action:"append_playlist",id:target,ids:addDraft} :
+    {action:"create_playlist",name,ids:addDraft};
+  if (await act(data,true)) {
+    const item = state.playlists.find(p => target ? p.id === target : p.name === name);
+    if (item) selected = "playlist:"+item.id;
+    musicSelected.clear();
+    closeEditors();
+    render();
+    musicMessage("Playlist saved.");
+  }
+});
 $("stop").addEventListener("click", () => act({action:"stop"}));
 $("select-all").addEventListener("change", () => {
-  musicSelected.clear();
-  if ($("select-all").checked) for (const track of state.music) musicSelected.add(track.id);
+  for (const track of visibleMusic()) {
+    if ($("select-all").checked) musicSelected.add(track.id);
+    else musicSelected.delete(track.id);
+  }
   renderMusic();
   controls();
 });
+$("music-search").addEventListener("input", () => { if (state) { renderMusic(); controls(); } });
+$("clear-selection").addEventListener("click", () => { musicSelected.clear(); renderMusic(); controls(); });
 function playMusic(all) {
   const ids = state.music.filter(t => all || musicSelected.has(t.id)).map(t => t.id);
   musicMessage("");
@@ -287,12 +515,12 @@ function playMusic(all) {
 }
 $("music-play").addEventListener("click", () => playMusic(false));
 $("music-all").addEventListener("click", () => playMusic(true));
-$("next").addEventListener("click", () => { musicMessage(""); act({action:"next"}, true); });
+$("next").addEventListener("click", () => act({action:"next"}));
 $("music-stop").addEventListener("click", () => { musicMessage(""); act({action:"stop"}, true); });
 $("music-delete").addEventListener("click", async () => {
-  if (!musicSelected.size || !confirm("Permanently delete the selected files?")) return;
+  if (!musicSelected.size || !confirm("Permanently delete the selected files and remove them from all playlists?")) return;
   if (await act({action:"delete_music", ids:[...musicSelected]}, true)) {
-    musicMessage("Selected files deleted.");
+    musicMessage("Selected files deleted and removed from playlists.");
   }
 });
 $("refresh").addEventListener("click", async () => {
@@ -302,7 +530,7 @@ $("refresh").addEventListener("click", async () => {
   try {
     state = await request("/api/state");
     render();
-  } catch(e) { musicMessage(e.message, true); }
+  } catch(e) { message(e.message, true); }
   finally { busy = false; controls(); }
 });
 $("upload").addEventListener("click", () => $("music-files").click());
