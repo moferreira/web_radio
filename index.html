@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web Radio</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+body{background:#f3f5f7;color:#24313c;font:16px system-ui,sans-serif;margin:0;padding:24px 12px}
+main{max-width:560px;margin:0 auto;background:white;border:1px solid #d5dce2;border-radius:10px;padding:24px}
+h1{font-size:26px;margin:0 0 6px}
+small{color:#576573}
+#stations{list-style:none;padding:0;margin:20px 0;border:1px solid #d5dce2;border-radius:6px;overflow:hidden}
+#stations li+li{border-top:1px solid #d5dce2}
+#stations label{display:flex;align-items:center;gap:12px;padding:14px;cursor:pointer;overflow-wrap:anywhere}
+#stations li.empty{padding:14px;color:#576573}
+input[type=radio]{width:20px;height:20px;flex-shrink:0;accent-color:#17619c}
+.station-name{flex:1}
+.playing{font-size:12px;font-weight:600;color:#19763c}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+button{flex:1;min-width:80px;border:1px solid #aeb8c2;background:#f5f7f9;color:#24313c;font:inherit;padding:12px;border-radius:5px;cursor:pointer}
+button.primary{background:#17619c;color:white;border-color:#17619c}
+button.stop{background:#fff;color:#a52e32;border-color:#c5a6a7}
+button:disabled{opacity:.45;cursor:default}
+#editor{margin-top:20px;border-top:1px solid #d5dce2;padding-top:12px}
+#editor label{display:block;margin:12px 0 4px}
+#editor input{width:100%;font:inherit;padding:10px;border:1px solid #aeb8c2;border-radius:4px}
+#message{min-height:24px;overflow-wrap:anywhere}
+.error{color:#a52e32}
+</style>
+</head>
+<body>
+<main>
+<h1>Web Radio</h1>
+<small>ESP destination: <span id="destination">—</span></small>
+<ul id="stations" aria-label="Radio stations"></ul>
+<div class="actions">
+<button type="button" class="primary" id="play" disabled>Play</button>
+<button type="button" class="stop" id="stop" disabled>Stop</button>
+</div>
+<div class="actions">
+<button type="button" id="add" disabled>Add</button>
+<button type="button" id="edit" disabled>Edit</button>
+<button type="button" id="delete" disabled>Delete</button>
+</div>
+<p id="message" role="status">Loading...</p>
+<form id="editor" hidden>
+<h2 id="editor-title">Add radio</h2>
+<label for="name">Radio name</label>
+<input id="name" maxlength="120" required>
+<label for="url">Stream URL</label>
+<input id="url" type="url" maxlength="2048" placeholder="https://..." required>
+<div class="actions">
+<button class="primary" id="save" type="submit">Save</button>
+<button id="cancel" type="button">Cancel</button>
+</div>
+</form>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let state = null, selected = null, editing = null, busy = false;
+function message(text, error=false) {
+  $("message").textContent = text;
+  $("message").classList.toggle("error", error);
+}
+function controls() {
+  const available = !!state && !busy;
+  for (const id of ["play","edit","delete"]) $(id).disabled = !available || !selected;
+  $("stop").disabled = !available || !state.playing;
+  $("add").disabled = !available;
+  $("save").disabled = !available;
+}
+function render() {
+  const stations = state.stations;
+  if (!stations.some(s => s.id === selected)) selected = state.playing || null;
+  $("destination").textContent = state.destination;
+  const list = $("stations");
+  list.replaceChildren();
+  if (!stations.length) {
+    const li = document.createElement("li");
+    li.className = "empty";
+    li.textContent = "No radio stations. Use Add to create one.";
+    list.append(li);
+  }
+  for (const station of stations) {
+    const li = document.createElement("li");
+    const label = document.createElement("label");
+    const radio = document.createElement("input");
+    radio.type = "radio";
+    radio.name = "station";
+    radio.checked = station.id === selected;
+    radio.addEventListener("change", () => { selected = station.id; controls(); });
+    const name = document.createElement("span");
+    name.className = "station-name";
+    name.textContent = station.name;
+    label.append(radio, name);
+    if (station.id === state.playing) {
+      const badge = document.createElement("span");
+      badge.className = "playing";
+      badge.textContent = "PLAYING";
+      label.append(badge);
+    }
+    li.append(label);
+    list.append(li);
+  }
+  const active = stations.find(s => s.id === state.playing);
+  message(active ? "VLC running: " + active.name : "Stopped.");
+  controls();
+}
+async function request(path, data) {
+  const options = {cache:"no-store"};
+  if (data) {
+    options.method = "POST";
+    options.headers = {"Content-Type":"application/json","X-Radio-Token":state.token};
+    options.body = JSON.stringify(data);
+  }
+  const response = await fetch(path, options);
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "Request failed.");
+  return result;
+}
+async function act(data) {
+  if (busy) return false;
+  busy = true;
+  controls();
+  try {
+    state = await request("/api/action", data);
+    render();
+    return true;
+  } catch (e) {
+    message(e.message, true);
+    return false;
+  } finally { busy = false; controls(); }
+}
+function openEditor(station) {
+  editing = station ? station.id : null;
+  $("editor-title").textContent = station ? "Edit radio" : "Add radio";
+  $("name").value = station ? station.name : "";
+  $("url").value = station ? station.url : "";
+  $("editor").hidden = false;
+  $("name").focus();
+}
+$("add").addEventListener("click", () => openEditor(null));
+$("edit").addEventListener("click", () => openEditor(state.stations.find(s => s.id === selected)));
+$("cancel").addEventListener("click", () => { $("editor").hidden = true; editing = null; });
+$("editor").addEventListener("submit", async e => {
+  e.preventDefault();
+  if (await act({action:editing ? "edit" : "add", id:editing, name:$("name").value, url:$("url").value})) {
+    $("editor").hidden = true;
+    editing = null;
+  }
+});
+$("delete").addEventListener("click", async () => {
+  const station = state.stations.find(s => s.id === selected);
+  if (station && confirm("Delete " + station.name + "?")) {
+    if (await act({action:"delete",id:selected})) $("editor").hidden = true;
+  }
+});
+$("play").addEventListener("click", () => act({action:"play",id:selected}));
+$("stop").addEventListener("click", () => act({action:"stop"}));
+(async () => {
+  try { state = await request("/api/state"); render(); }
+  catch(e) { message("Cannot reach radio service. " + e.message, true); }
+})();
+</script>
+</body>
+</html>

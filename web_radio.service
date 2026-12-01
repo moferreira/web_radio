@@ -1,0 +1,26 @@
+[Unit]
+Description=Web Radio VLC streaming service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=web-radio
+Group=web-radio
+WorkingDirectory=/var/lib/web_radio
+Environment=HOME=/var/lib/web_radio
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/web_radio.conf
+ExecStart=/usr/bin/python3 /opt/web_radio/radio.py
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/web_radio
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
