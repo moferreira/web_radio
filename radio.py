@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, unquote
 import uuid
 
-STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/web_radio"))
+STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/web_radio")).resolve()
 STATIONS_FILE = STATE_DIR / "radios.json"
 MUSIC_DIR = STATE_DIR / "music"
 MUSIC_FILE = STATE_DIR / "music.json"
@@ -174,8 +174,10 @@ class Radio:
                     raise
                 return self.state()
         finally:
-            temp.unlink(missing_ok=True)
-            self.upload_lock.release()
+            try:
+                temp.unlink(missing_ok=True)
+            finally:
+                self.upload_lock.release()
 
     def find(self, station_id):
         for station in self.stations:
@@ -189,6 +191,7 @@ class Radio:
             self.process = None
             self.current = None
             self.queue = []
+            self.repeat = self.shuffle = False
             self.stopped_at = time.monotonic()
             RC_SOCKET.unlink(missing_ok=True)
             PLAYLIST_FILE.unlink(missing_ok=True)
@@ -206,6 +209,7 @@ class Radio:
             self.stopped_at = time.monotonic()
         self.current = None
         self.queue = []
+        self.repeat = self.shuffle = False
         RC_SOCKET.unlink(missing_ok=True)
         PLAYLIST_FILE.unlink(missing_ok=True)
 
@@ -390,7 +394,10 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 1024 * 1024:
                 return self.reply(400, {"error": "Invalid request size."})
-            data = json.loads(self.rfile.read(length))
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise ValueError("Incomplete request.")
+            data = json.loads(body)
             if not isinstance(data, dict):
                 raise ValueError("Invalid request.")
             with self.server.radio.lock:

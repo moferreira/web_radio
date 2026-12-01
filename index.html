@@ -36,6 +36,8 @@ section.music{margin-top:24px;padding-top:12px;border-top:1px solid #d5dce2}
 .options label{display:flex;align-items:center;gap:6px;cursor:pointer}
 #upload-progress{width:100%;height:16px}
 #music-message{min-height:24px;overflow-wrap:anywhere}
+#queue-details{margin-top:12px;color:#576573;overflow-wrap:anywhere}
+#queue-details ol{padding-left:24px;margin:8px 0;max-height:160px;overflow:auto}
 h2{font-size:20px;margin:18px 0 8px}
 </style>
 </head>
@@ -92,6 +94,7 @@ h2{font-size:20px;margin:18px 0 8px}
 <button type="button" id="refresh" disabled>Refresh</button>
 </div>
 <small id="queue-status"></small>
+<details id="queue-details" hidden><summary>Playlist order</summary><ol id="queue-list"></ol></details>
 </section>
 </main>
 <script>
@@ -205,6 +208,16 @@ function renderMusic() {
       "Playlist: " + state.queue.length + " tracks" +
       (state.shuffle ? " | Shuffle" : "") + (state.repeat ? " | Repeat" : "") :
       "No active music playlist.";
+  const queue = $("queue-list");
+  queue.replaceChildren();
+  $("queue-details").hidden = !state.queue.length;
+  for (const id of state.queue) {
+    const track = state.music.find(t => t.id === id);
+    if (!track) continue;
+    const li = document.createElement("li");
+    li.textContent = track.name;
+    queue.append(li);
+  }
 }
 function updateSelectAll() {
   $("select-all").checked = state.music.length > 0 && musicSelected.size === state.music.length;

@@ -1,6 +1,9 @@
 """Regression tests for the radio and local music library (no network or VLC needed)."""
 import io
 import json
+import threading
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from pathlib import Path
 import tempfile
 import unittest
@@ -83,6 +86,40 @@ class RadioTests(unittest.TestCase):
         self.app.action({"action":"stop"})
         self.assertFalse(self.app.queue)
         self.assertFalse(radio.PLAYLIST_FILE.exists())
+
+    def test_http_upload_and_token(self):
+        server = radio.ThreadingHTTPServer(("127.0.0.1", 0), radio.Handler)
+        server.radio = self.app
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        with urlopen(base + "/api/state", timeout=3) as response:
+            state = json.load(response)
+        self.assertEqual(state["music"], [])
+        headers = {"Content-Type":"application/octet-stream", "X-Filename":"M%C3%BAsica.mp3"}
+        req = Request(base + "/api/upload", data=b"abc", headers=headers)
+        with self.assertRaises(HTTPError) as error:
+            urlopen(req, timeout=3)
+        self.assertEqual(error.exception.code, 403)
+        headers["X-Radio-Token"] = state["token"]
+        req = Request(base + "/api/upload", data=b"abc", headers=headers)
+        with urlopen(req, timeout=3) as response:
+            result = json.load(response)
+        self.assertEqual(result["music"][0]["name"], "Música.mp3")
+        self.assertEqual(result["music"][0]["size"], 3)
+
+    @patch("radio.socket.socket")
+    def test_next_uses_private_control_socket(self, socket_factory):
+        self.app.queue = ["track"]
+        self.app.process = MagicMock()
+        self.app.process.poll.return_value = None
+        connection = socket_factory.return_value.__enter__.return_value
+        connection.recv.return_value = b"next: returned 0 (no error)\r\n"
+        self.app.next_track()
+        connection.connect.assert_called_once_with(str(radio.RC_SOCKET))
+        connection.sendall.assert_called_once_with(b"next\n")
 
     def test_invalid_playlist(self):
         with self.assertRaises(ValueError):

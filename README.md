@@ -40,7 +40,9 @@ Codec support depends on the installed VLC build. Only upload trusted media.
 
 Select tracks with checkboxes, then Play Selected, or choose Play All.
 The playlist uses library/upload order by default. Shuffle randomizes
-the order once at start; Repeat loops that playlist. Next requests the
+the order once at start; Repeat loops that playlist. Expand Playlist order
+to see the submitted playback order. The library persists; individual named
+playlists are not saved separately. Next requests the
 next item using VLC's private Unix control socket. Stop stops radio or
 music. Radio and music are mutually exclusive. Delete Selected permanently
 removes selected music files; if any are in the active playlist, playback
