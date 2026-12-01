@@ -8,12 +8,24 @@ from pathlib import Path
 import secrets
 import signal
 import subprocess
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlsplit
+import random
+import shutil
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit, unquote
 import uuid
 
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/web_radio"))
 STATIONS_FILE = STATE_DIR / "radios.json"
+MUSIC_DIR = STATE_DIR / "music"
+MUSIC_FILE = STATE_DIR / "music.json"
+PLAYLIST_FILE = STATE_DIR / "current.m3u8"
+RC_SOCKET = STATE_DIR / "vlc.sock"
+MAX_UPLOAD = 1024 ** 3
+DISK_RESERVE = 256 * 1024 ** 2
+MEDIA_EXTENSIONS = frozenset(".mp3 .flac .aac .m4a .wav .ogg .oga .opus .wma .aiff .aif .alac .mp2 .ac3 .m4b .mp4 .m4v .mkv .webm .avi .mov .mpeg .mpg .ts .m2ts .wmv .3gp .flv .ogv".split())
 ESP_IP = str(ipaddress.IPv4Address(os.environ.get("ESP_IP", "192.168.1.104")))
 ESP_PORT = int(os.environ.get("ESP_PORT", "5004"))
 if not 1 <= ESP_PORT <= 65535:
@@ -40,11 +52,65 @@ def validate_station(name, url):
     return name, url
 
 
+def validate_music_name(name):
+    if (not isinstance(name, str) or not name.strip() or len(name.encode("utf-8")) > 240
+            or name in (".", "..") or "/" in name or "\\" in name
+            or any(ord(c) < 32 or ord(c) == 127 for c in name)):
+        raise ValueError("Invalid media filename.")
+    suffix = Path(name).suffix.lower()
+    if suffix not in MEDIA_EXTENSIONS:
+        raise ValueError("Unsupported media filename extension.")
+    return name, suffix
+
+
+def atomic_json(path, data):
+    temp = path.with_suffix(".tmp")
+    try:
+        with temp.open("w", encoding="utf-8") as file:
+            json.dump(data, file, ensure_ascii=False, indent=2)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 class Radio:
     def __init__(self):
         self.stations = []
         self.process = None
         self.current = None
+        self.queue = []
+        self.repeat = False
+        self.shuffle = False
+        self.stopped_at = 0.0
+        self.lock = threading.RLock()
+        self.upload_lock = threading.Lock()
+        MUSIC_DIR.mkdir(mode=0o700, exist_ok=True)
+        for temp in MUSIC_DIR.glob(".upload-*.tmp"):
+            temp.unlink(missing_ok=True)
+        self.music = []
+        if MUSIC_FILE.exists():
+            records = json.loads(MUSIC_FILE.read_text(encoding="utf-8"))
+            if not isinstance(records, list):
+                raise ValueError("Invalid music.json")
+            seen = set()
+            for item in records:
+                if not isinstance(item, dict):
+                    raise ValueError("Invalid media record")
+                name, suffix = validate_music_name(item["name"])
+                ident = item["id"]
+                if (not isinstance(ident, str) or len(ident) != 32
+                        or any(c not in "0123456789abcdef" for c in ident)
+                        or ident in seen or item["file"] != ident + suffix):
+                    raise ValueError("Invalid media ID or stored filename")
+                seen.add(ident)
+                path = MUSIC_DIR / item["file"]
+                if path.is_file() and not path.is_symlink():
+                    self.music.append(item)
+                else:
+                    print(f"Missing media: {name}", flush=True)
         if STATIONS_FILE.exists():
             self.stations = json.loads(STATIONS_FILE.read_text(encoding="utf-8"))
             if not isinstance(self.stations, list):
@@ -62,14 +128,54 @@ class Radio:
                         "url": "https://stream-icy.bauermedia.pt/comercial.aac"}])
 
     def save(self, stations):
-        temp = STATIONS_FILE.with_suffix(".tmp")
-        with temp.open("w", encoding="utf-8") as file:
-            json.dump(stations, file, ensure_ascii=False, indent=2)
-            file.write("\n")
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temp, STATIONS_FILE)
+        atomic_json(STATIONS_FILE, stations)
         self.stations = stations
+
+    def save_music(self, records):
+        atomic_json(MUSIC_FILE, records)
+        self.music = records
+
+    def find_music(self, ident):
+        for item in self.music:
+            if item["id"] == ident:
+                return item
+        raise ValueError("Select an existing music file.")
+
+    def upload(self, name, length, source):
+        name, suffix = validate_music_name(name)
+        if not 0 < length <= MAX_UPLOAD:
+            raise ValueError("File must be between 1 byte and 1 GiB.")
+        if not self.upload_lock.acquire(blocking=False):
+            raise ValueError("Another upload is in progress. Try again.")
+        ident = uuid.uuid4().hex
+        stored = ident + suffix
+        temp = MUSIC_DIR / (".upload-" + ident + ".tmp")
+        target = MUSIC_DIR / stored
+        try:
+            if shutil.disk_usage(MUSIC_DIR).free < length + DISK_RESERVE:
+                raise ValueError("Not enough disk space (256 MiB reserve).")
+            with temp.open("xb") as file:
+                remaining = length
+                while remaining:
+                    chunk = source.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise ValueError("Incomplete upload.")
+                    file.write(chunk)
+                    remaining -= len(chunk)
+                file.flush()
+                os.fsync(file.fileno())
+            with self.lock:
+                os.replace(temp, target)
+                try:
+                    self.save_music(self.music + [{"id": ident, "name": name,
+                                                   "file": stored, "size": length}])
+                except Exception:
+                    target.unlink(missing_ok=True)
+                    raise
+                return self.state()
+        finally:
+            temp.unlink(missing_ok=True)
+            self.upload_lock.release()
 
     def find(self, station_id):
         for station in self.stations:
@@ -82,6 +188,10 @@ class Radio:
             print(f"VLC exited: {self.process.returncode}", flush=True)
             self.process = None
             self.current = None
+            self.queue = []
+            self.stopped_at = time.monotonic()
+            RC_SOCKET.unlink(missing_ok=True)
+            PLAYLIST_FILE.unlink(missing_ok=True)
 
     def stop(self):
         if self.process is not None:
@@ -93,7 +203,17 @@ class Radio:
                     self.process.kill()
                     self.process.wait()
             self.process = None
+            self.stopped_at = time.monotonic()
         self.current = None
+        self.queue = []
+        RC_SOCKET.unlink(missing_ok=True)
+        PLAYLIST_FILE.unlink(missing_ok=True)
+
+    def wait_sender_release(self):
+        # The ESP locks a sender's IP, source port and SSRC for two seconds.
+        delay = 2.1 - (time.monotonic() - self.stopped_at)
+        if self.stopped_at and delay > 0:
+            time.sleep(delay)
 
     def play(self, station_id):
         station = self.find(station_id)
@@ -101,6 +221,7 @@ class Radio:
         if self.current == station_id and self.process is not None:
             return
         self.stop()
+        self.wait_sender_release()
         sout = ("#transcode{acodec=s16b,samplerate=44100,channels=2}"
                 f":rtp{{dst={ESP_IP},port={ESP_PORT}}}")
         # Argument list, not a shell. Only HTTP(S) URLs can be saved.
@@ -113,9 +234,90 @@ class Radio:
         self.current = station_id
         print(f"VLC started for station {station_id}, pid={self.process.pid}", flush=True)
 
+    def play_music(self, ids, shuffle=False, repeat=False):
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+            raise ValueError("Select music files.")
+        if len(set(ids)) != len(ids):
+            raise ValueError("Duplicate playlist entries.")
+        if not isinstance(shuffle, bool) or not isinstance(repeat, bool):
+            raise ValueError("Invalid playlist options.")
+        tracks = [self.find_music(ident) for ident in ids]
+        for item in tracks:
+            path = MUSIC_DIR / item["file"]
+            if not path.is_file() or path.is_symlink():
+                raise ValueError("A music file is missing.")
+        if shuffle:
+            random.shuffle(tracks)
+        self.stop()
+        self.wait_sender_release()
+        # Keep one VLC process and one stream output for the whole playlist.
+        # Only server-generated absolute file URIs are written to the M3U.
+        PLAYLIST_FILE.write_text(
+            "#EXTM3U\n" + "".join((MUSIC_DIR / item["file"]).as_uri() + "\n"
+                                  for item in tracks), encoding="utf-8")
+        sout = ("#transcode{vcodec=none,acodec=s16b,samplerate=44100,channels=2}"
+                f":gather:rtp{{dst={ESP_IP},port={ESP_PORT}}}")
+        try:
+            self.process = subprocess.Popen(
+                [VLC, "--no-video", "--no-sout-video", "--no-sout-spu",
+                 "--no-one-instance", "--play-and-exit", "--sout-keep",
+                 "--no-random", "--no-repeat", "--loop" if repeat else "--no-loop",
+                 "--extraintf=oldrc", "--rc-fake-tty", f"--rc-unix={RC_SOCKET}",
+                 "--sout", sout, str(PLAYLIST_FILE)],
+                stdin=subprocess.DEVNULL, cwd=STATE_DIR,
+            )
+        except OSError:
+            PLAYLIST_FILE.unlink(missing_ok=True)
+            raise
+        self.queue = [item["id"] for item in tracks]
+        self.shuffle, self.repeat = shuffle, repeat
+        print(f"VLC playlist started: {len(tracks)} tracks, pid={self.process.pid}", flush=True)
+
+    def next_track(self):
+        self.reap()
+        if not self.queue or self.process is None:
+            raise ValueError("No music playlist is running.")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(2)
+                conn.connect(str(RC_SOCKET))
+                conn.sendall(b"next\n")
+                reply = b""
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and len(reply) < 8192:
+                    conn.settimeout(max(0.01, deadline - time.monotonic()))
+                    chunk = conn.recv(1024)
+                    if not chunk:
+                        break
+                    reply += chunk
+                    if b"next: returned 0" in reply:
+                        return
+                    if b"next: returned" in reply or b"Unknown command" in reply:
+                        break
+        except OSError as exc:
+            raise ValueError("VLC control not ready or no longer running. Refresh and retry.") from exc
+        # The final track may have ended while VLC processed Next.
+        self.reap()
+        if self.process is not None:
+            raise ValueError("VLC did not confirm the Next command.")
+
+    def delete_music(self, ids):
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+            raise ValueError("Select music files.")
+        ids = set(ids)
+        tracks = [self.find_music(ident) for ident in ids]
+        if ids.intersection(self.queue):
+            self.stop()
+        self.save_music([item for item in self.music if item["id"] not in ids])
+        for item in tracks:
+            (MUSIC_DIR / item["file"]).unlink(missing_ok=True)
+
     def state(self):
         self.reap()
         return {"stations": self.stations, "playing": self.current,
+                "music": [{k: item[k] for k in ("id", "name", "size")} for item in self.music],
+                "queue": self.queue, "repeat": self.repeat, "shuffle": self.shuffle,
+                "max_upload": MAX_UPLOAD,
                 "destination": f"{ESP_IP}:{ESP_PORT}", "token": TOKEN}
 
     def action(self, data):
@@ -139,6 +341,12 @@ class Radio:
                 self.stop()
         elif action == "play":
             self.play(station_id)
+        elif action == "play_music":
+            self.play_music(data.get("ids"), data.get("shuffle", False), data.get("repeat", False))
+        elif action == "delete_music":
+            self.delete_music(data.get("ids"))
+        elif action == "next":
+            self.next_track()
         elif action == "stop":
             self.stop()
         else:
@@ -164,24 +372,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/api/state":
             return self.reply(404, {"error": "Not found."})
-        self.reply(200, self.server.radio.state())
+        with self.server.radio.lock:
+            result = self.server.radio.state()
+        self.reply(200, result)
 
     def do_POST(self):
-        if self.path != "/api/action":
+        if self.path not in ("/api/action", "/api/upload"):
             return self.reply(404, {"error": "Not found."})
         token = self.headers.get("X-Radio-Token", "")
         if not hmac.compare_digest(token.encode("utf-8"), TOKEN.encode("ascii")):
             return self.reply(403, {"error": "Session expired. Refresh the page."})
+        if self.path == "/api/upload":
+            return self.do_upload()
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "Expected JSON."})
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 8192:
+            if not 0 < length <= 1024 * 1024:
                 return self.reply(400, {"error": "Invalid request size."})
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError("Invalid request.")
-            result = self.server.radio.action(data)
+            with self.server.radio.lock:
+                result = self.server.radio.action(data)
         except (ValueError, UnicodeError) as exc:
             return self.reply(400, {"error": str(exc)})
         except OSError as exc:
@@ -189,10 +402,27 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(500, {"error": "Operation failed. Check the service log."})
         self.reply(200, result)
 
+    def do_upload(self):
+        if self.headers.get_content_type() != "application/octet-stream":
+            return self.reply(415, {"error": "Expected a binary media file."})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= MAX_UPLOAD:
+                return self.reply(413, {"error": "Maximum file size is 1 GiB."})
+            name = unquote(self.headers.get("X-Filename", ""), errors="strict")
+            self.request.settimeout(60)
+            result = self.server.radio.upload(name, length, self.rfile)
+        except (ValueError, UnicodeError) as exc:
+            return self.reply(400, {"error": str(exc)})
+        except OSError as exc:
+            print(f"Upload failed: {exc}", flush=True)
+            return self.reply(500, {"error": "Upload failed. Check disk space and service log."})
+        self.reply(200, result)
+
 
 def main():
     radio = Radio()
-    server = HTTPServer(("127.0.0.1", API_PORT), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", API_PORT), Handler)
     server.radio = radio
     server.timeout = 1
 
@@ -204,10 +434,12 @@ def main():
     print(f"web_radio ready, ESP destination {ESP_IP}:{ESP_PORT}", flush=True)
     try:
         while True:
-            radio.reap()
+            with radio.lock:
+                radio.reap()
             server.handle_request()
     finally:
-        radio.stop()
+        with radio.lock:
+            radio.stop()
         server.server_close()
 
 

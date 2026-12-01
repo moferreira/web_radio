@@ -8,14 +8,14 @@
 <style>
 *{box-sizing:border-box}
 body{background:#f3f5f7;color:#24313c;font:16px system-ui,sans-serif;margin:0;padding:24px 12px}
-main{max-width:560px;margin:0 auto;background:white;border:1px solid #d5dce2;border-radius:10px;padding:24px}
+main{max-width:640px;margin:0 auto;background:white;border:1px solid #d5dce2;border-radius:10px;padding:24px}
 h1{font-size:26px;margin:0 0 6px}
 small{color:#576573}
-#stations{list-style:none;padding:0;margin:20px 0;border:1px solid #d5dce2;border-radius:6px;overflow:hidden}
-#stations li+li{border-top:1px solid #d5dce2}
-#stations label{display:flex;align-items:center;gap:12px;padding:14px;cursor:pointer;overflow-wrap:anywhere}
-#stations li.empty{padding:14px;color:#576573}
-input[type=radio]{width:20px;height:20px;flex-shrink:0;accent-color:#17619c}
+#stations,#music{list-style:none;padding:0;margin:20px 0;border:1px solid #d5dce2;border-radius:6px;overflow:hidden}
+#stations li+li,#music li+li{border-top:1px solid #d5dce2}
+#stations label,#music label{display:flex;align-items:center;gap:12px;padding:14px;cursor:pointer;overflow-wrap:anywhere}
+#stations li.empty,#music li.empty{padding:14px;color:#576573}
+input[type=radio],#music input[type=checkbox]{width:20px;height:20px;flex-shrink:0;accent-color:#17619c}
 .station-name{flex:1}
 .playing{font-size:12px;font-weight:600;color:#19763c}
 .actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
@@ -28,12 +28,22 @@ button:disabled{opacity:.45;cursor:default}
 #editor input{width:100%;font:inherit;padding:10px;border:1px solid #aeb8c2;border-radius:4px}
 #message{min-height:24px;overflow-wrap:anywhere}
 .error{color:#a52e32}
+section.music{margin-top:24px;padding-top:12px;border-top:1px solid #d5dce2}
+#music{max-height:360px;overflow:auto}
+#music li label{align-items:flex-start}
+.track-size{font-size:12px;color:#576573;white-space:nowrap}
+.options{display:flex;flex-wrap:wrap;gap:18px;margin:12px 0}
+.options label{display:flex;align-items:center;gap:6px;cursor:pointer}
+#upload-progress{width:100%;height:16px}
+#music-message{min-height:24px;overflow-wrap:anywhere}
+h2{font-size:20px;margin:18px 0 8px}
 </style>
 </head>
 <body>
 <main>
 <h1>Web Radio</h1>
 <small>ESP destination: <span id="destination">—</span></small>
+<h2>Internet Radio</h2>
 <ul id="stations" aria-label="Radio stations"></ul>
 <div class="actions">
 <button type="button" class="primary" id="play" disabled>Play</button>
@@ -56,11 +66,40 @@ button:disabled{opacity:.45;cursor:default}
 <button id="cancel" type="button">Cancel</button>
 </div>
 </form>
+<section class="music">
+<h2>Music Library</h2>
+<small>Upload audio or video files. Only audio is streamed.</small>
+<div class="actions">
+<button type="button" id="upload" disabled>Upload Music</button>
+<button type="button" id="music-delete" disabled>Delete Selected</button>
+</div>
+<input type="file" id="music-files" accept="audio/*,video/*,.flac,.opus,.mkv,.m4a,.wma,.ts,.m2ts,.aiff,.ac3,.ogg" multiple hidden>
+<progress id="upload-progress" max="100" value="0" hidden></progress>
+<p id="music-message" role="status"></p>
+<div class="options">
+<label><input type="checkbox" id="select-all"> Select all</label>
+<label><input type="checkbox" id="shuffle"> Shuffle</label>
+<label><input type="checkbox" id="repeat"> Repeat playlist</label>
+</div>
+<ul id="music" aria-label="Music library"></ul>
+<div class="actions">
+<button type="button" class="primary" id="music-play" disabled>Play Selected</button>
+<button type="button" class="primary" id="music-all" disabled>Play All</button>
+</div>
+<div class="actions">
+<button type="button" id="next" disabled>Next</button>
+<button type="button" class="stop" id="music-stop" disabled>Stop</button>
+<button type="button" id="refresh" disabled>Refresh</button>
+</div>
+<small id="queue-status"></small>
+</section>
 </main>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
 let state = null, selected = null, editing = null, busy = false;
+const musicSelected = new Set();
+let uploadBusy = false;
 function message(text, error=false) {
   $("message").textContent = text;
   $("message").classList.toggle("error", error);
@@ -68,9 +107,17 @@ function message(text, error=false) {
 function controls() {
   const available = !!state && !busy;
   for (const id of ["play","edit","delete"]) $(id).disabled = !available || !selected;
-  $("stop").disabled = !available || !state.playing;
+  $("stop").disabled = !available || !(state.playing || state.queue.length);
   $("add").disabled = !available;
   $("save").disabled = !available;
+  $("upload").disabled = !available || uploadBusy;
+  $("music-delete").disabled = !available || !musicSelected.size;
+  $("music-play").disabled = !available || !musicSelected.size;
+  $("music-all").disabled = !available || !state.music.length;
+  $("select-all").disabled = !available || !state.music.length;
+  $("next").disabled = !available || !state.queue.length;
+  $("music-stop").disabled = !available || !(state.playing || state.queue.length);
+  $("refresh").disabled = !available;
 }
 function render() {
   const stations = state.stations;
@@ -106,8 +153,62 @@ function render() {
     list.append(li);
   }
   const active = stations.find(s => s.id === state.playing);
-  message(active ? "VLC running: " + active.name : "Stopped.");
+  message(active ? "VLC running: " + active.name :
+          state.queue.length ? "Music playlist running." : "Stopped.");
+  renderMusic();
   controls();
+}
+function musicMessage(text, error=false) {
+  $("music-message").textContent = text;
+  $("music-message").classList.toggle("error", error);
+}
+function formatSize(bytes) {
+  if (bytes >= 1024**3) return (bytes / 1024**3).toFixed(2) + " GiB";
+  if (bytes >= 1024**2) return (bytes / 1024**2).toFixed(1) + " MiB";
+  return Math.ceil(bytes / 1024) + " KiB";
+}
+function renderMusic() {
+  const valid = new Set(state.music.map(t => t.id));
+  for (const id of musicSelected) if (!valid.has(id)) musicSelected.delete(id);
+  const list = $("music");
+  list.replaceChildren();
+  if (!state.music.length) {
+    const li = document.createElement("li");
+    li.className = "empty";
+    li.textContent = "No music files. Use Upload Music.";
+    list.append(li);
+  }
+  for (const track of state.music) {
+    const li = document.createElement("li");
+    const label = document.createElement("label");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = musicSelected.has(track.id);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) musicSelected.add(track.id);
+      else musicSelected.delete(track.id);
+      updateSelectAll();
+      controls();
+    });
+    const name = document.createElement("span");
+    name.className = "station-name";
+    name.textContent = track.name;
+    const size = document.createElement("span");
+    size.className = "track-size";
+    size.textContent = formatSize(track.size);
+    label.append(checkbox, name, size);
+    li.append(label);
+    list.append(li);
+  }
+  updateSelectAll();
+  $("queue-status").textContent = state.queue.length ?
+      "Playlist: " + state.queue.length + " tracks" +
+      (state.shuffle ? " | Shuffle" : "") + (state.repeat ? " | Repeat" : "") :
+      "No active music playlist.";
+}
+function updateSelectAll() {
+  $("select-all").checked = state.music.length > 0 && musicSelected.size === state.music.length;
+  $("select-all").indeterminate = musicSelected.size > 0 && musicSelected.size < state.music.length;
 }
 async function request(path, data) {
   const options = {cache:"no-store"};
@@ -121,7 +222,7 @@ async function request(path, data) {
   if (!response.ok) throw new Error(result.error || "Request failed.");
   return result;
 }
-async function act(data) {
+async function act(data, musicAction=false) {
   if (busy) return false;
   busy = true;
   controls();
@@ -130,7 +231,7 @@ async function act(data) {
     render();
     return true;
   } catch (e) {
-    message(e.message, true);
+    (musicAction ? musicMessage : message)(e.message, true);
     return false;
   } finally { busy = false; controls(); }
 }
@@ -160,6 +261,101 @@ $("delete").addEventListener("click", async () => {
 });
 $("play").addEventListener("click", () => act({action:"play",id:selected}));
 $("stop").addEventListener("click", () => act({action:"stop"}));
+$("select-all").addEventListener("change", () => {
+  musicSelected.clear();
+  if ($("select-all").checked) for (const track of state.music) musicSelected.add(track.id);
+  renderMusic();
+  controls();
+});
+function playMusic(all) {
+  const ids = state.music.filter(t => all || musicSelected.has(t.id)).map(t => t.id);
+  musicMessage("");
+  return act({action:"play_music", ids, shuffle:$("shuffle").checked, repeat:$("repeat").checked}, true);
+}
+$("music-play").addEventListener("click", () => playMusic(false));
+$("music-all").addEventListener("click", () => playMusic(true));
+$("next").addEventListener("click", () => { musicMessage(""); act({action:"next"}, true); });
+$("music-stop").addEventListener("click", () => { musicMessage(""); act({action:"stop"}, true); });
+$("music-delete").addEventListener("click", async () => {
+  if (!musicSelected.size || !confirm("Permanently delete the selected files?")) return;
+  if (await act({action:"delete_music", ids:[...musicSelected]}, true)) {
+    musicMessage("Selected files deleted.");
+  }
+});
+$("refresh").addEventListener("click", async () => {
+  if (busy) return;
+  busy = true;
+  controls();
+  try {
+    state = await request("/api/state");
+    render();
+  } catch(e) { musicMessage(e.message, true); }
+  finally { busy = false; controls(); }
+});
+$("upload").addEventListener("click", () => $("music-files").click());
+function uploadFile(file, index, total) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/upload");
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.setRequestHeader("X-Radio-Token", state.token);
+    xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name));
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable) {
+        $("upload-progress").value = 100 * (index + event.loaded/event.total) / total;
+        musicMessage("Uploading " + (index+1) + "/" + total + ": " + file.name +
+                     " (" + Math.round(100*event.loaded/event.total) + "%)");
+      }
+    };
+    xhr.onload = () => {
+      let result;
+      try { result = JSON.parse(xhr.responseText); }
+      catch (_) { reject(new Error("Upload rejected (HTTP " + xhr.status + ").")); return; }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(result);
+      else reject(new Error(result.error || "Upload failed."));
+    };
+    xhr.onerror = () => reject(new Error("Upload connection failed."));
+    xhr.onabort = () => reject(new Error("Upload cancelled."));
+    xhr.send(file);
+  });
+}
+$("music-files").addEventListener("change", async () => {
+  const files = Array.from($("music-files").files);
+  $("music-files").value = "";
+  if (!files.length || busy || uploadBusy) return;
+  uploadBusy = true;
+  controls();
+  $("upload-progress").hidden = false;
+  $("upload-progress").value = 0;
+  let completed = 0;
+  const errors = [];
+  for (let i=0; i<files.length; i++) {
+    const file = files[i];
+    try {
+      if (!file.size || file.size > state.max_upload) throw new Error("File must be between 1 byte and 1 GiB.");
+      musicMessage("Uploading " + (i+1) + "/" + files.length + ": " + file.name);
+      await uploadFile(file, i, files.length);
+      completed++;
+    } catch(e) { errors.push(file.name + ": " + e.message); }
+    $("upload-progress").value = 100 * (i+1) / files.length;
+  }
+  // Request one fresh snapshot after all files. Do not overwrite control state
+  // with an earlier upload response while a separate play request is pending.
+  while (busy) await new Promise(resolve => setTimeout(resolve, 50));
+  busy = true;
+  try {
+    state = await request("/api/state");
+    render();
+  } catch(e) { errors.push("Refresh: " + e.message); }
+  finally {
+    busy = false;
+    uploadBusy = false;
+    $("upload-progress").hidden = true;
+    controls();
+  }
+  musicMessage("Uploaded " + completed + "/" + files.length + " files." +
+               (errors.length ? " " + errors.join(" | ") : ""), errors.length > 0);
+});
 (async () => {
   try { state = await request("/api/state"); render(); }
   catch(e) { message("Cannot reach radio service. " + e.message, true); }

@@ -30,11 +30,42 @@ that the VLC process is running, not that the ESP speaker is connected.
 Reload the page for a fresh status snapshot. No automatic polling.
 Playback stops when the service or VM restarts.
 
+## Music library
+
+Upload one or more local audio/video files using Upload Music. Supported
+extensions include MP3, AAC, M4A, FLAC, WAV, OGG, Opus, MP4, MKV and other
+common VLC media containers. Files are stored as uploaded, not transcoded
+on upload; VLC decodes them during playback and transmits only audio.
+Codec support depends on the installed VLC build. Only upload trusted media.
+
+Select tracks with checkboxes, then Play Selected, or choose Play All.
+The playlist uses library/upload order by default. Shuffle randomizes
+the order once at start; Repeat loops that playlist. Next requests the
+next item using VLC's private Unix control socket. Stop stops radio or
+music. Radio and music are mutually exclusive. Delete Selected permanently
+removes selected music files; if any are in the active playlist, playback
+stops first. Use Refresh to update status after the playlist ends.
+Playback and the library do not depend on the browser remaining open.
+
+Uploads are sent sequentially and streamed to disk with progress. Limit:
+1 GiB per file, with 256 MiB free disk space reserved. File names are
+validated and stored under generated IDs, not user-supplied paths.
+The library is private to the service, outside Apache's document root.
+No new Python modules or system packages are required.
+
+The music playlist uses one VLC process and persistent stream output,
+with a private control socket. A brief transition between tracks may
+still occur. When changing from one source/session to another, the service
+waits for the ESP's two-second RTP source-lock timeout before starting
+the next process. Verify transitions on the actual ESP32.
+
 ## Configuration and data
 
 - /etc/web_radio.conf: destination IPv4 and UDP port (defaults to
   192.168.1.104:5004). Edit and run systemctl restart web_radio.
 - /var/lib/web_radio/radios.json: saved stations; kept across deployments.
+- /var/lib/web_radio/music.json: music catalog; kept across deployments.
+- /var/lib/web_radio/music/: original media files; kept across deployments.
 - /var/www/html/index.html: public page, copied from the repository.
 - /opt/web_radio/radio.py: Python backend.
 - /var/backups/web_radio-original-index.html: original page backup.

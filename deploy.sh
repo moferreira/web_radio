@@ -15,12 +15,14 @@ fi
 
 # Check Python syntax without leaving bytecode in the checkout.
 python3 -c 'from pathlib import Path; compile(Path("radio.py").read_text(), "radio.py", "exec")'
+python3 -B -m unittest -q test_radio.py
 
 # Preserve local configuration and existing station data during upgrades.
 if [[ ! -e /etc/web_radio.conf ]]; then
     install -o root -g root -m 0644 web_radio.conf /etc/web_radio.conf
 fi
 install -d -o web-radio -g web-radio -m 0750 /var/lib/web_radio
+install -d -o web-radio -g web-radio -m 0700 /var/lib/web_radio/music
 install -d -m 0755 /var/www/html
 
 # Keep one backup of the original Apache default page, outside the web root.
@@ -30,7 +32,7 @@ fi
 
 install -o root -g root -m 0644 web_radio.service /etc/systemd/system/web_radio.service
 install -o root -g root -m 0644 web_radio.apache.conf /etc/apache2/conf-available/web_radio.conf
-a2enmod proxy proxy_http
+a2enmod proxy proxy_http env
 a2enconf web_radio
 apache2ctl configtest
 
