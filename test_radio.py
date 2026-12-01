@@ -20,6 +20,7 @@ class RadioTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         self.paths = patch.multiple(radio, STATE_DIR=root,
+                                    ESP_IP="192.168.1.104", ESP_PORT=5004,
                                     STATIONS_FILE=root / "radios.json",
                                     MUSIC_DIR=root / "music",
                                     MUSIC_FILE=root / "music.json",

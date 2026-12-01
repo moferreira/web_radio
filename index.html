@@ -187,7 +187,7 @@ h2{font-size:20px;margin:18px 0 8px}
 <div class="actions"><button type="button" id="firmware-delete" disabled>Delete Version</button></div>
 <form id="firmware-form">
 <label for="firmware-version">Firmware version</label>
-<input id="firmware-version" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}" placeholder="a8708d6" required>
+<input id="firmware-version" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}" placeholder="a8708d6" required>
 <label for="firmware-file">Merged binary (.bin)</label>
 <input id="firmware-file" type="file" accept=".bin,application/octet-stream" required>
 <div class="actions"><button type="submit" class="primary" id="firmware-upload" disabled>Upload Firmware</button></div>
