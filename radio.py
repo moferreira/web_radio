@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Local web_radio backend. No third-party Python modules."""
 import hmac
+import hashlib
+import re
+import struct
+from datetime import datetime, timezone
 import ipaddress
 import json
 import os
@@ -22,6 +26,12 @@ STATIONS_FILE = STATE_DIR / "radios.json"
 MUSIC_DIR = STATE_DIR / "music"
 MUSIC_FILE = STATE_DIR / "music.json"
 PLAYLISTS_FILE = STATE_DIR / "playlists.json"
+RECEIVERS_FILE = STATE_DIR / "receivers.json"
+FIRMWARE_DIR = STATE_DIR / "firmware"
+FIRMWARE_FILE = STATE_DIR / "firmware.json"
+FIRMWARE_SIZE = 4 * 1024 * 1024
+VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+ID_RE = re.compile(r"[0-9a-f]{32}")
 PLAYLIST_FILE = STATE_DIR / "current.m3u8"
 RC_SOCKET = STATE_DIR / "vlc.sock"
 MAX_UPLOAD = 1024 ** 3
@@ -77,6 +87,44 @@ def atomic_json(path, data):
         temp.unlink(missing_ok=True)
 
 
+def validate_receiver(name, ip, port):
+    if (not isinstance(name, str) or not name.strip() or len(name.strip()) > 120
+            or any(ord(c) < 32 or ord(c) == 127 for c in name)):
+        raise ValueError("Enter a receiver name (1-120 characters).")
+    if not isinstance(ip, str):
+        raise ValueError("Enter an IPv4 address.")
+    address = ipaddress.IPv4Address(ip.strip())
+    if (address.is_unspecified or address.is_loopback or address.is_multicast
+            or address.is_reserved or address.is_link_local
+            or address == ipaddress.IPv4Address("255.255.255.255")):
+        raise ValueError("Enter a unicast IPv4 address for an ESP receiver.")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("UDP port must be between 1 and 65535.")
+    return name.strip(), str(address), port
+
+
+def validate_firmware(data):
+    # This project uses a 4 MiB original ESP32 flash image at address 0x0.
+    # Structural checks are not a signature or a test of the executable.
+    if len(data) != FIRMWARE_SIZE:
+        raise ValueError("Use a complete 4 MiB merged ESP32 flash image.")
+    if data[:0x1000] != b"\xff" * 0x1000:
+        raise ValueError("Expected an image starting at flash address 0x0.")
+    for offset in (0x1000, 0x10000):
+        if data[offset] != 0xe9 or not 1 <= data[offset+1] <= 16:
+            raise ValueError("Missing ESP32 bootloader or application image.")
+        if data[offset+12:offset+14] != b"\x00\x00":
+            raise ValueError("Expected the original ESP32 chip target.")
+    expected = [(1, 2, 0x9000, 0x6000), (1, 1, 0xf000, 0x1000),
+                (0, 0, 0x10000, 0x3f0000)]
+    for index, entry in enumerate(expected):
+        magic, kind, subtype, offset, size = struct.unpack_from("<HBBII", data, 0x8000 + 32*index)
+        if magic != 0x50aa or (kind, subtype, offset, size) != entry:
+            raise ValueError("Partition layout does not match ESP Radio Transmitter.")
+    if data[0x9000:0x10000] != b"\xff" * 0x7000:
+        raise ValueError("NVS/PHY partitions must be blank. Merge build outputs, not a device flash dump.")
+
+
 class Radio:
     def __init__(self):
         self.stations = []
@@ -89,6 +137,8 @@ class Radio:
         self.stopped_at = 0.0
         self.lock = threading.RLock()
         self.upload_lock = threading.Lock()
+        self.load_receivers()
+        self.load_firmware()
         MUSIC_DIR.mkdir(mode=0o700, exist_ok=True)
         for temp in MUSIC_DIR.glob(".upload-*.tmp"):
             temp.unlink(missing_ok=True)
@@ -154,6 +204,154 @@ class Radio:
                 if len(kept) != len(ids):
                     print(f"Playlist {name}: unavailable media references omitted", flush=True)
                 self.playlists.append({"id": ident, "name": name, "ids": kept})
+
+    def load_receivers(self):
+        if RECEIVERS_FILE.exists():
+            data = json.loads(RECEIVERS_FILE.read_text(encoding="utf-8"))
+            records, active = data["receivers"], data["active"]
+            if not isinstance(records, list) or not records:
+                raise ValueError("Invalid receivers.json")
+            seen = set()
+            self.receivers = []
+            for item in records:
+                ident = item["id"]
+                if not isinstance(ident, str) or not ID_RE.fullmatch(ident) or ident in seen:
+                    raise ValueError("Invalid receiver ID")
+                seen.add(ident)
+                name, ip, port = validate_receiver(item["name"], item["ip"], item["port"])
+                self.receivers.append({"id": ident, "name": name, "ip": ip, "port": port})
+            if active not in seen:
+                raise ValueError("Invalid active receiver")
+            self.active_receiver = active
+        else:
+            name, ip, port = validate_receiver("Default ESP", ESP_IP, ESP_PORT)
+            ident = uuid.uuid4().hex
+            self.save_receivers([{"id": ident, "name": name, "ip": ip, "port": port}], ident)
+
+    def save_receivers(self, records, active):
+        atomic_json(RECEIVERS_FILE, {"receivers": records, "active": active})
+        self.receivers, self.active_receiver = records, active
+
+    def find_receiver(self, ident):
+        for item in self.receivers:
+            if item["id"] == ident:
+                return item
+        raise ValueError("Select an existing receiver.")
+
+    def destination(self):
+        item = self.find_receiver(self.active_receiver)
+        return item["ip"], item["port"]
+
+    def restart_for_destination(self, old_destination):
+        if self.destination() == old_destination:
+            return
+        self.reap()
+        if self.process is None:
+            return
+        station, playlist = self.current, self.current_playlist
+        queue, shuffle, repeat = list(self.queue), self.shuffle, self.repeat
+        self.stop()
+        if station is not None:
+            self.play(station)
+        elif queue:
+            # Preserve the already chosen order, including a shuffled order.
+            self.play_music(queue, False, repeat)
+            self.shuffle = shuffle
+            self.current_playlist = playlist
+
+    def receiver_action(self, data):
+        action, ident = data.get("action"), data.get("id")
+        old = self.destination()
+        if action in ("add_receiver", "edit_receiver"):
+            name, ip, port = validate_receiver(data.get("name"), data.get("ip"), data.get("port"))
+            if action == "add_receiver":
+                records = self.receivers + [{"id": uuid.uuid4().hex, "name": name, "ip": ip, "port": port}]
+            else:
+                self.find_receiver(ident)
+                records = [{"id": ident, "name": name, "ip": ip, "port": port}
+                           if item["id"] == ident else item for item in self.receivers]
+            self.save_receivers(records, self.active_receiver)
+        elif action == "select_receiver":
+            self.find_receiver(ident)
+            self.save_receivers(self.receivers, ident)
+        elif action == "delete_receiver":
+            self.find_receiver(ident)
+            if len(self.receivers) == 1:
+                raise ValueError("Keep at least one receiver.")
+            records = [item for item in self.receivers if item["id"] != ident]
+            active = records[0]["id"] if ident == self.active_receiver else self.active_receiver
+            self.save_receivers(records, active)
+        else:
+            raise ValueError("Unknown receiver action.")
+        self.restart_for_destination(old)
+
+    def load_firmware(self):
+        FIRMWARE_DIR.mkdir(mode=0o700, exist_ok=True)
+        for temp in FIRMWARE_DIR.glob(".upload-*.tmp"):
+            temp.unlink(missing_ok=True)
+        self.firmware = []
+        if not FIRMWARE_FILE.exists():
+            return
+        records = json.loads(FIRMWARE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(records, list):
+            raise ValueError("Invalid firmware.json")
+        ids, versions = set(), set()
+        for item in records:
+            ident, version = item["id"], item["version"]
+            if (not isinstance(ident, str) or not ID_RE.fullmatch(ident) or ident in ids
+                    or not isinstance(version, str) or not VERSION_RE.fullmatch(version)
+                    or version.casefold() in versions
+                    or item["size"] != FIRMWARE_SIZE
+                    or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])):
+                raise ValueError("Invalid firmware record")
+            ids.add(ident)
+            versions.add(version.casefold())
+            path = FIRMWARE_DIR / (ident + ".bin")
+            if path.is_file() and not path.is_symlink() and path.stat().st_size == FIRMWARE_SIZE:
+                self.firmware.append(item)
+
+    def upload_firmware(self, version, data):
+        if not isinstance(version, str) or not VERSION_RE.fullmatch(version):
+            raise ValueError("Version: use 1-64 letters, digits, dots, underscores or hyphens.")
+        validate_firmware(data)
+        if any(item["version"].casefold() == version.casefold() for item in self.firmware):
+            raise ValueError("That firmware version already exists.")
+        if shutil.disk_usage(FIRMWARE_DIR).free < FIRMWARE_SIZE + DISK_RESERVE:
+            raise ValueError("Not enough disk space (256 MiB reserve).")
+        ident = uuid.uuid4().hex
+        target = FIRMWARE_DIR / (ident + ".bin")
+        temp = FIRMWARE_DIR / (".upload-" + ident + ".tmp")
+        item = {"id": ident, "version": version, "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "uploaded": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        records = self.firmware + [item]
+        try:
+            with temp.open("xb") as file:
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temp, target)
+            try:
+                atomic_json(FIRMWARE_FILE, records)
+            except Exception:
+                target.unlink(missing_ok=True)
+                raise
+            self.firmware = records
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def find_firmware(self, ident):
+        for item in self.firmware:
+            if item["id"] == ident:
+                return item
+        raise ValueError("Select an existing firmware version.")
+
+    def delete_firmware(self, ident):
+        self.find_firmware(ident)
+        records = [item for item in self.firmware if item["id"] != ident]
+        atomic_json(FIRMWARE_FILE, records)
+        self.firmware = records
+        (FIRMWARE_DIR / (ident + ".bin")).unlink(missing_ok=True)
 
     @staticmethod
     def playlist_name(name):
@@ -331,8 +529,9 @@ class Radio:
             return
         self.stop()
         self.wait_sender_release()
+        ip, port = self.destination()
         sout = ("#transcode{acodec=s16b,samplerate=44100,channels=2}"
-                f":rtp{{dst={ESP_IP},port={ESP_PORT}}}")
+                f":rtp{{dst={ip},port={port}}}")
         # Argument list, not a shell. Only HTTP(S) URLs can be saved.
         self.process = subprocess.Popen(
             [VLC, "--no-video", "--no-one-instance", "--play-and-exit",
@@ -364,8 +563,9 @@ class Radio:
         PLAYLIST_FILE.write_text(
             "#EXTM3U\n" + "".join((MUSIC_DIR / item["file"]).as_uri() + "\n"
                                   for item in tracks), encoding="utf-8")
+        ip, port = self.destination()
         sout = ("#transcode{vcodec=none,acodec=s16b,samplerate=44100,channels=2}"
-                f":gather:rtp{{dst={ESP_IP},port={ESP_PORT}}}")
+                f":gather:rtp{{dst={ip},port={port}}}")
         try:
             self.process = subprocess.Popen(
                 [VLC, "--no-video", "--no-sout-video", "--no-sout-spu",
@@ -428,12 +628,15 @@ class Radio:
 
     def state(self):
         self.reap()
+        ip, port = self.destination()
         return {"stations": self.stations, "playing": self.current,
+                "receivers": self.receivers, "active_receiver": self.active_receiver,
+                "firmware": self.firmware, "firmware_size": FIRMWARE_SIZE,
                 "playlists": self.playlists, "playing_playlist": self.current_playlist,
                 "music": [{k: item[k] for k in ("id", "name", "size")} for item in self.music],
                 "queue": self.queue, "repeat": self.repeat, "shuffle": self.shuffle,
                 "max_upload": MAX_UPLOAD,
-                "destination": f"{ESP_IP}:{ESP_PORT}", "token": TOKEN}
+                "destination": f"{ip}:{port}", "token": TOKEN}
 
     def action(self, data):
         action = data.get("action")
@@ -456,6 +659,10 @@ class Radio:
                 self.stop()
         elif action == "play":
             self.play(station_id)
+        elif action in ("add_receiver", "edit_receiver", "select_receiver", "delete_receiver"):
+            self.receiver_action(data)
+        elif action == "delete_firmware":
+            self.delete_firmware(station_id)
         elif action == "create_playlist":
             self.create_playlist(data.get("name"), data.get("ids"))
         elif action == "edit_playlist":
@@ -495,20 +702,47 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_GET(self):
+        prefix = "/api/firmware/download/"
+        if self.path.startswith(prefix):
+            return self.download_firmware(self.path[len(prefix):])
         if self.path != "/api/state":
             return self.reply(404, {"error": "Not found."})
         with self.server.radio.lock:
             result = self.server.radio.state()
         self.reply(200, result)
 
+    def download_firmware(self, ident):
+        if not ID_RE.fullmatch(ident):
+            return self.reply(404, {"error": "Not found."})
+        try:
+            with self.server.radio.lock:
+                item = self.server.radio.find_firmware(ident)
+                data = (FIRMWARE_DIR / (ident + ".bin")).read_bytes()
+                if len(data) != FIRMWARE_SIZE or hashlib.sha256(data).hexdigest() != item["sha256"]:
+                    return self.reply(500, {"error": "Stored firmware failed integrity check."})
+        except (ValueError, FileNotFoundError):
+            return self.reply(404, {"error": "Firmware not found."})
+        except OSError:
+            return self.reply(500, {"error": "Cannot read firmware."})
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Disposition", f'attachment; filename="esp-radio-{item["version"]}.bin"')
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_POST(self):
-        if self.path not in ("/api/action", "/api/upload"):
+        if self.path not in ("/api/action", "/api/upload", "/api/firmware/upload"):
             return self.reply(404, {"error": "Not found."})
         token = self.headers.get("X-Radio-Token", "")
         if not hmac.compare_digest(token.encode("utf-8"), TOKEN.encode("ascii")):
             return self.reply(403, {"error": "Session expired. Refresh the page."})
         if self.path == "/api/upload":
             return self.do_upload()
+        if self.path == "/api/firmware/upload":
+            return self.do_firmware_upload()
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "Expected JSON."})
         try:
@@ -528,6 +762,26 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as exc:
             print(f"Operation failed: {exc}", flush=True)
             return self.reply(500, {"error": "Operation failed. Check the service log."})
+        self.reply(200, result)
+
+    def do_firmware_upload(self):
+        if self.headers.get_content_type() != "application/octet-stream":
+            return self.reply(415, {"error": "Expected a binary flash image."})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length != FIRMWARE_SIZE:
+                return self.reply(400, {"error": "Use a complete 4 MiB merged flash image."})
+            self.request.settimeout(60)
+            data = self.rfile.read(length)
+            version = self.headers.get("X-Firmware-Version", "")
+            with self.server.radio.lock:
+                self.server.radio.upload_firmware(version, data)
+                result = self.server.radio.state()
+        except (ValueError, UnicodeError) as exc:
+            return self.reply(400, {"error": str(exc)})
+        except OSError as exc:
+            print(f"Firmware upload failed: {exc}", flush=True)
+            return self.reply(500, {"error": "Firmware upload failed."})
         self.reply(200, result)
 
     def do_upload(self):
@@ -559,7 +813,8 @@ def main():
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    print(f"web_radio ready, ESP destination {ESP_IP}:{ESP_PORT}", flush=True)
+    ip, port = radio.destination()
+    print(f"web_radio ready, ESP destination {ip}:{port}", flush=True)
     try:
         while True:
             with radio.lock:

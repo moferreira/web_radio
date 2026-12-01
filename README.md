@@ -83,10 +83,58 @@ Named playlists store only track IDs in playlists.json, not copies of media.
 Existing radios.json, music.json and the original media files are unchanged
 by the upgrade. The playlists catalog is created on the first save.
 
+## ESP receivers
+
+Add, edit and delete named receivers from the ESP Receivers section.
+Choose one and click Use Receiver. The existing ESP_IP and ESP_PORT in
+/etc/web_radio.conf are imported as Default ESP the first time; after that
+receivers.json is authoritative and the active receiver is persisted.
+Deleting the active receiver selects the first remaining receiver; at least
+one receiver must remain. Only one destination plays at a time.
+When the destination changes during playback, VLC is restarted with the
+same radio or the same ordered music queue and repeat/shuffle settings.
+Music starts again at the beginning of that queue (no seeking). A short
+pause is normal. The current ESP firmware always listens on UDP 5004;
+changing the server-side port does not reconfigure the device.
+
+## ESP firmware distribution
+
+Upload Firmware accepts a complete 4 MiB flash image for the original ESP32
+and this project's fixed partition layout. Give it a version identifier
+(e.g. the firmware Git commit). Multiple versions can coexist. Download
+Firmware provides the original bytes and the UI displays SHA-256. A version
+label is supplied by the uploader, not inferred from the image. Uploads
+check image headers, partition layout, exact size and erased NVS/PHY;
+these are structural checks, not a signature or proof that firmware boots.
+Use only trusted build outputs. No flash dumps, application-only binaries,
+ESP32-S3 binaries or automatic/OTA flashing.
+
+On the workstation with ESP-IDF 5.5 configured, in esp-radio-transmitter:
+
+```sh
+idf.py build
+idf.py merge-bin -f raw --fill-flash-size 4MB -o esp-radio-full.bin
+```
+
+Upload esp-radio-full.bin from the build command's output path (check
+the path printed by idf.py). To flash a downloaded full image on a compatible
+4 MiB original ESP32, with the ESP-IDF environment active:
+
+```sh
+esptool.py --chip esp32 -p /dev/ttyUSB0 write_flash 0x0 esp-radio-VERSION.bin
+```
+
+**Full-image flashing erases all previous Wi-Fi/Bluetooth configuration.**
+It is intended for new devices or a deliberate clean installation. Reconfigure
+Wi-Fi and Bluetooth using the ESP setup pages afterward. Do not upload
+a read_flash dump, which may contain secrets. Flashing is done on the
+workstation with USB access, not by the media server.
+
 ## Configuration and data
 
-- /etc/web_radio.conf: destination IPv4 and UDP port (defaults to
-  192.168.1.104:5004). Edit and run systemctl restart web_radio.
+- /etc/web_radio.conf: initial IPv4 and UDP port (defaults to 192.168.1.104:5004).
+- /var/lib/web_radio/receivers.json: saved receivers and active destination.
+- /var/lib/web_radio/firmware.json and firmware/: version metadata and full images.
 - /var/lib/web_radio/radios.json: saved stations; kept across deployments.
 - /var/lib/web_radio/music.json: music catalog; kept across deployments.
 - /var/lib/web_radio/playlists.json: named playlists; kept across deployments.

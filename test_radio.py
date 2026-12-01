@@ -1,6 +1,8 @@
 """Regression tests for the radio and local music library (no network or VLC needed)."""
 import io
 import json
+import struct
+import hashlib
 import threading
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -22,6 +24,9 @@ class RadioTests(unittest.TestCase):
                                     MUSIC_DIR=root / "music",
                                     MUSIC_FILE=root / "music.json",
                                     PLAYLISTS_FILE=root / "playlists.json",
+                                    RECEIVERS_FILE=root / "receivers.json",
+                                    FIRMWARE_DIR=root / "firmware",
+                                    FIRMWARE_FILE=root / "firmware.json",
                                     PLAYLIST_FILE=root / "current.m3u8",
                                     RC_SOCKET=root / "vlc.sock")
         self.paths.start()
@@ -179,6 +184,99 @@ class RadioTests(unittest.TestCase):
         self.assertIsNone(self.app.current_playlist)
         self.assertEqual(self.app.queue,[])
         self.assertEqual(len(self.app.music),2)
+
+    def test_receiver_persistence_and_validation(self):
+        original = self.app.active_receiver
+        self.assertEqual(self.app.destination(), (radio.ESP_IP, radio.ESP_PORT))
+        self.app.action({"action":"add_receiver","name":"Gym","ip":"192.168.1.105","port":5004})
+        ident = self.app.receivers[-1]["id"]
+        self.app.action({"action":"select_receiver","id":ident})
+        self.assertEqual(radio.Radio().destination(),("192.168.1.105",5004))
+        self.app.action({"action":"edit_receiver","id":ident,"name":"Gym 2","ip":"192.168.1.106","port":5005})
+        self.assertEqual(radio.Radio().destination(),("192.168.1.106",5005))
+        self.app.action({"action":"delete_receiver","id":ident})
+        self.assertEqual(self.app.active_receiver,original)
+        with self.assertRaises(ValueError):
+            self.app.action({"action":"delete_receiver","id":original})
+        for ip, port in (("bad",5004),("224.0.0.1",5004),("192.168.1.1",0),("192.168.1.1",True)):
+            with self.assertRaises(ValueError):
+                self.app.action({"action":"add_receiver","name":"bad","ip":ip,"port":port})
+
+    @patch("radio.subprocess.Popen")
+    def test_switch_live_radio_and_playlist(self, popen):
+        process = MagicMock()
+        process.poll.return_value = None
+        popen.return_value = process
+        self.app.action({"action":"add_receiver","name":"Gym","ip":"192.168.1.105","port":5004})
+        second = self.app.receivers[-1]["id"]
+        first = self.app.active_receiver
+        station = self.app.stations[0]["id"]
+        self.app.play(station)
+        with patch.object(self.app,"wait_sender_release"):
+            self.app.action({"action":"select_receiver","id":second})
+            self.assertEqual(self.app.current,station)
+            self.assertTrue(any("dst=192.168.1.105,port=5004" in arg for arg in popen.call_args.args[0]))
+            a,b = [self.upload(name) for name in ("a.mp3","b.mp3")]
+            self.app.create_playlist("Mix",[a["id"],b["id"]])
+            ident = self.app.playlists[0]["id"]
+            self.app.play_playlist(ident,True,True)
+            queue = list(self.app.queue)
+            self.app.action({"action":"select_receiver","id":first})
+            self.assertEqual(self.app.current_playlist,ident)
+            self.assertEqual(self.app.queue,queue)
+            self.assertTrue(self.app.repeat and self.app.shuffle)
+            self.assertTrue(any(f"dst={radio.ESP_IP},port={radio.ESP_PORT}" in arg
+                                for arg in popen.call_args.args[0]))
+
+    @staticmethod
+    def synthetic_firmware():
+        data = bytearray(b"\xff" * radio.FIRMWARE_SIZE)
+        for offset in (0x1000,0x10000):
+            data[offset:offset+2] = b"\xe9\x01"
+            data[offset+12:offset+14] = b"\x00\x00"
+        for index, entry in enumerate([(1,2,0x9000,0x6000),(1,1,0xf000,0x1000),(0,0,0x10000,0x3f0000)]):
+            struct.pack_into("<HBBII",data,0x8000+32*index,0x50aa,*entry)
+        return bytes(data)
+
+    def test_firmware_storage_and_checks(self):
+        data = self.synthetic_firmware()
+        self.app.upload_firmware("a8708d6",data)
+        item = self.app.firmware[0]
+        self.assertEqual(item["sha256"],hashlib.sha256(data).hexdigest())
+        self.assertEqual(radio.Radio().firmware,[item])
+        self.assertEqual((radio.FIRMWARE_DIR/(item["id"]+".bin")).read_bytes(),data)
+        for version, payload in (("../bad",data),("a8708d6",data),("small",b"x"),
+                                 ("bad-header",b"\xff"*radio.FIRMWARE_SIZE)):
+            with self.assertRaises(ValueError):
+                self.app.upload_firmware(version,payload)
+        dump = bytearray(data)
+        dump[0x9000] = 0
+        with self.assertRaises(ValueError):
+            self.app.upload_firmware("dump",bytes(dump))
+        self.app.action({"action":"delete_firmware","id":item["id"]})
+        self.assertEqual(radio.Radio().firmware,[])
+
+    def test_firmware_http_upload_download(self):
+        server = radio.ThreadingHTTPServer(("127.0.0.1",0),radio.Handler)
+        server.radio = self.app
+        thread = threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        data = self.synthetic_firmware()
+        req = Request(base+"/api/firmware/upload",data=data,headers={
+            "Content-Type":"application/octet-stream","X-Radio-Token":radio.TOKEN,
+            "X-Firmware-Version":"test"})
+        with urlopen(req,timeout=10) as response:
+            result = json.load(response)
+        item = result["firmware"][0]
+        with urlopen(base+"/api/firmware/download/"+item["id"],timeout=10) as response:
+            self.assertEqual(response.read(),data)
+            self.assertIn("esp-radio-test.bin",response.headers["Content-Disposition"])
+        with self.assertRaises(HTTPError) as err:
+            urlopen(base+"/api/firmware/download/not-an-id",timeout=3)
+        self.assertEqual(err.exception.code,404)
 
     def test_invalid_playlist(self):
         with self.assertRaises(ValueError):

@@ -23,9 +23,9 @@ button{flex:1;min-width:80px;border:1px solid #aeb8c2;background:#f5f7f9;color:#
 button.primary{background:#17619c;color:white;border-color:#17619c}
 button.stop{background:#fff;color:#a52e32;border-color:#c5a6a7}
 button:disabled{opacity:.45;cursor:default}
-#editor,#playlist-editor,#add-playlist-form{margin-top:20px;border-top:1px solid #d5dce2;padding-top:12px}
-#editor label,#playlist-editor label,#add-playlist-form label,.search-label{display:block;margin:12px 0 4px}
-#editor input,#playlist-editor input,#add-playlist-form input,#playlist-target,#music-search{width:100%;font:inherit;padding:10px;border:1px solid #aeb8c2;border-radius:4px}
+#editor,#playlist-editor,#add-playlist-form,#receiver-editor{margin-top:20px;border-top:1px solid #d5dce2;padding-top:12px}
+#editor label,#playlist-editor label,#add-playlist-form label,#receiver-editor label,#firmware-form label,.search-label{display:block;margin:12px 0 4px}
+#editor input,#playlist-editor input,#add-playlist-form input,#playlist-target,#music-search,#receiver-select,#receiver-editor input,#firmware-select,#firmware-form input{width:100%;font:inherit;padding:10px;border:1px solid #aeb8c2;border-radius:4px}
 #message{min-height:24px;overflow-wrap:anywhere}
 .error{color:#a52e32}
 details.music{margin-top:24px;padding-top:18px;border-top:1px solid #d5dce2}
@@ -51,6 +51,11 @@ h2{font-size:20px;margin:18px 0 8px}
 #music-search{margin:4px 0 8px}
 #selection-count{display:block}
 #playlist-message{color:#a52e32;overflow-wrap:anywhere}
+#receiver-message,#firmware-message,#firmware-info{overflow-wrap:anywhere}
+#firmware-info{font-size:13px;color:#576573;white-space:pre-wrap}
+#firmware-form{margin-top:16px}
+#firmware-download{display:block;text-align:center;padding:12px;border:1px solid #17619c;border-radius:5px;color:#17619c;text-decoration:none}
+#firmware-download[hidden]{display:none}
 @media(max-width:480px){main{padding:16px}body{padding:12px 8px}.track-size{font-size:11px}}
 
 </style>
@@ -59,6 +64,32 @@ h2{font-size:20px;margin:18px 0 8px}
 <main>
 <h1>Play Media</h1>
 <small>ESP destination: <span id="destination">—</span></small>
+<details class="music" id="receivers-section">
+<summary>ESP Receivers</summary>
+<label for="receiver-select" class="search-label">Receiver</label>
+<select id="receiver-select" disabled></select>
+<div class="actions">
+<button type="button" class="primary" id="receiver-use" disabled>Use Receiver</button>
+<button type="button" id="receiver-add" disabled>Add</button>
+<button type="button" id="receiver-edit" disabled>Edit</button>
+<button type="button" id="receiver-delete" disabled>Delete</button>
+</div>
+<small>One active receiver. Switching during playback restarts the stream; music starts at the beginning of the current queue.</small>
+<p id="receiver-message" role="status"></p>
+<form id="receiver-editor" hidden>
+<label for="receiver-name">Name</label>
+<input id="receiver-name" maxlength="120" required>
+<label for="receiver-ip">IPv4 address</label>
+<input id="receiver-ip" placeholder="192.168.1.104" required>
+<label for="receiver-port">UDP port</label>
+<input id="receiver-port" type="number" min="1" max="65535" step="1" value="5004" required>
+<small>Use port 5004 with the current ESP firmware.</small>
+<div class="actions">
+<button type="submit" class="primary" id="receiver-save">Save</button>
+<button type="button" id="receiver-cancel">Cancel</button>
+</div>
+</form>
+</details>
 <h2>Radios &amp; Playlists</h2>
 <ul id="stations" aria-label="Radios and playlists"></ul>
 <div class="actions">
@@ -146,6 +177,24 @@ h2{font-size:20px;margin:18px 0 8px}
 <button type="button" class="stop" id="music-stop" disabled>Stop</button>
 </div>
 </details>
+<details class="music">
+<summary>ESP Firmware</summary>
+<p class="hint">Store complete original ESP32 4 MiB flash images (bootloader, partition table and app). Build from source; never upload a flash dump containing credentials.</p>
+<label for="firmware-select" class="search-label">Stored version</label>
+<select id="firmware-select" disabled></select>
+<p id="firmware-info"></p>
+<a id="firmware-download" hidden>Download Firmware</a>
+<div class="actions"><button type="button" id="firmware-delete" disabled>Delete Version</button></div>
+<form id="firmware-form">
+<label for="firmware-version">Firmware version</label>
+<input id="firmware-version" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}" placeholder="a8708d6" required>
+<label for="firmware-file">Merged binary (.bin)</label>
+<input id="firmware-file" type="file" accept=".bin,application/octet-stream" required>
+<div class="actions"><button type="submit" class="primary" id="firmware-upload" disabled>Upload Firmware</button></div>
+</form>
+<p id="firmware-message" role="status"></p>
+<p class="hint">Flash the downloaded image at address 0x0 on a compatible original ESP32 with 4 MiB flash. This erases saved Wi-Fi and Bluetooth settings. No remote flashing or OTA.</p>
+</details>
 </main>
 <script>
 "use strict";
@@ -154,6 +203,7 @@ let state = null, selected = null, editing = null, busy = false;
 let playlistDraft = null, addDraft = null;
 const musicSelected = new Set();
 let uploadBusy = false;
+let receiverEditing = null, receiverFormOpen = false, firmwareBusy = false;
 function message(text, error=false) {
   $("message").textContent = text;
   $("message").classList.toggle("error", error);
@@ -206,12 +256,26 @@ function controls() {
   $("next").disabled = !available || !state.queue.length;
   $("music-stop").disabled = !available || !(state.playing || state.queue.length);
   $("refresh").disabled = !available;
+  const receiver = state && state.receivers.find(r => r.id === $("receiver-select").value);
+  $("receiver-select").disabled = !available;
+  $("receiver-use").disabled = !available || !receiver || receiver.id === state.active_receiver;
+  $("receiver-add").disabled = !available;
+  $("receiver-edit").disabled = !available || !receiver;
+  $("receiver-delete").disabled = !available || !receiver || state.receivers.length < 2;
+  $("receiver-save").disabled = !available || !receiverFormOpen;
+  $("receiver-cancel").disabled = busy;
+  $("firmware-select").disabled = !available || !state.firmware.length;
+  $("firmware-upload").disabled = !available || firmwareBusy;
+  $("firmware-delete").disabled = !available || firmwareBusy || !$("firmware-select").value;
 }
 function render() {
   const stations = mediaItems();
   const activeKey = activeMediaKey();
   if (!stations.some(s => s.key === selected)) selected = activeKey || null;
-  $("destination").textContent = state.destination;
+  const activeReceiver = state.receivers.find(r => r.id === state.active_receiver);
+  $("destination").textContent = (activeReceiver ? activeReceiver.name + " — " : "") + state.destination;
+  renderReceivers();
+  renderFirmware();
   const list = $("stations");
   list.replaceChildren();
   if (!stations.length) {
@@ -252,6 +316,139 @@ function render() {
   renderMusic();
   controls();
 }
+function sectionMessage(id, text, error=false) {
+  $(id).textContent = text;
+  $(id).classList.toggle("error", error);
+}
+function renderReceivers() {
+  const select = $("receiver-select");
+  const old = select.value;
+  select.replaceChildren();
+  for (const r of state.receivers) {
+    select.add(new Option(r.name + " (" + r.ip + ":" + r.port + ")" +
+      (r.id === state.active_receiver ? " — ACTIVE" : ""),r.id));
+  }
+  select.value = state.receivers.some(r => r.id === old) ? old : state.active_receiver;
+}
+function receiverForm(item) {
+  receiverEditing = item ? item.id : null;
+  receiverFormOpen = true;
+  $("receiver-name").value = item ? item.name : "";
+  $("receiver-ip").value = item ? item.ip : "";
+  $("receiver-port").value = item ? item.port : 5004;
+  $("receiver-editor").hidden = false;
+  sectionMessage("receiver-message", "");
+  controls();
+  $("receiver-name").focus();
+}
+function closeReceiverForm() {
+  receiverFormOpen = false;
+  receiverEditing = null;
+  $("receiver-editor").hidden = true;
+  controls();
+}
+async function receiverAction(data) {
+  const ok = await act(data);
+  sectionMessage("receiver-message", ok ? "Receiver settings saved." : $("message").textContent, !ok);
+  return ok;
+}
+$("receiver-select").addEventListener("change", controls);
+$("receiver-add").addEventListener("click", () => receiverForm(null));
+$("receiver-edit").addEventListener("click", () =>
+  receiverForm(state.receivers.find(r => r.id === $("receiver-select").value)));
+$("receiver-cancel").addEventListener("click", closeReceiverForm);
+$("receiver-use").addEventListener("click", async () => {
+  const id = $("receiver-select").value;
+  if (state.playing || state.queue.length) {
+    if (!confirm("Switch receiver and restart the current stream?")) return;
+  }
+  if (await receiverAction({action:"select_receiver",id})) closeReceiverForm();
+});
+$("receiver-delete").addEventListener("click", async () => {
+  const receiver = state.receivers.find(r => r.id === $("receiver-select").value);
+  if (!receiver) return;
+  const extra = receiver.id === state.active_receiver ?
+      " Another receiver will become active; any stream will restart if the destination changes." : "";
+  if (confirm("Delete receiver " + receiver.name + "?" + extra)) {
+    if (await receiverAction({action:"delete_receiver",id:receiver.id})) closeReceiverForm();
+  }
+});
+$("receiver-editor").addEventListener("submit", async e => {
+  e.preventDefault();
+  if (busy || !receiverFormOpen) return;
+  const old = state.receivers.find(r => r.id === receiverEditing);
+  const ip = $("receiver-ip").value.trim();
+  const port = Number($("receiver-port").value);
+  if (old && old.id === state.active_receiver && (old.ip !== ip || old.port !== port)
+      && (state.playing || state.queue.length)
+      && !confirm("Change active destination and restart the current stream?")) return;
+  if (await receiverAction({action:receiverEditing ? "edit_receiver" : "add_receiver",
+                            id:receiverEditing,name:$("receiver-name").value,ip,port})) {
+    if (!receiverEditing) {
+      $("receiver-select").value = state.receivers[state.receivers.length-1].id;
+    }
+    closeReceiverForm();
+  }
+});
+function firmwareDetails() {
+  const item = state.firmware.find(f => f.id === $("firmware-select").value);
+  const link = $("firmware-download");
+  link.hidden = !item;
+  if (item) {
+    link.href = "/api/firmware/download/" + encodeURIComponent(item.id);
+    $("firmware-info").textContent = "Version: " + item.version + "\nSize: 4 MiB\nSHA-256: " + item.sha256 +
+      "\nUploaded: " + item.uploaded;
+  } else {
+    link.removeAttribute("href");
+    $("firmware-info").textContent = "No firmware uploaded yet.";
+  }
+}
+function renderFirmware() {
+  const select = $("firmware-select");
+  const old = select.value;
+  select.replaceChildren();
+  for (const item of state.firmware) select.add(new Option(item.version,item.id));
+  select.value = state.firmware.some(f => f.id === old) ? old :
+    (state.firmware.length ? state.firmware[state.firmware.length-1].id : "");
+  firmwareDetails();
+}
+$("firmware-select").addEventListener("change", () => { firmwareDetails(); controls(); });
+$("firmware-delete").addEventListener("click", async () => {
+  const item = state.firmware.find(f => f.id === $("firmware-select").value);
+  if (item && confirm("Delete stored firmware " + item.version + "?")) {
+    const ok = await act({action:"delete_firmware",id:item.id});
+    sectionMessage("firmware-message", ok ? "Firmware deleted." : $("message").textContent, !ok);
+  }
+});
+$("firmware-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  if (busy || firmwareBusy || !state) return;
+  const file = $("firmware-file").files[0];
+  const version = $("firmware-version").value.trim();
+  if (!file || file.size !== state.firmware_size || !file.name.toLowerCase().endsWith(".bin")) {
+    return sectionMessage("firmware-message","Select a complete 4 MiB merged .bin image.",true);
+  }
+  busy = firmwareBusy = true;
+  controls();
+  sectionMessage("firmware-message","Uploading firmware...");
+  try {
+    const response = await fetch("/api/firmware/upload", {
+      method:"POST", headers:{"Content-Type":"application/octet-stream",
+        "X-Radio-Token":state.token,"X-Firmware-Version":version}, body:file
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Upload failed.");
+    state = result;
+    render();
+    const item = state.firmware.find(f => f.version === version);
+    if (item) $("firmware-select").value = item.id;
+    firmwareDetails();
+    $("firmware-version").value = "";
+    $("firmware-file").value = "";
+    sectionMessage("firmware-message","Firmware stored successfully.");
+  } catch(e) { sectionMessage("firmware-message", e.message,true); }
+  finally { busy = firmwareBusy = false; controls(); }
+});
 function musicMessage(text, error=false) {
   $("music-message").textContent = text;
   $("music-message").classList.toggle("error", error);

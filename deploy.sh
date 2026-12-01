@@ -23,6 +23,7 @@ if [[ ! -e /etc/web_radio.conf ]]; then
 fi
 install -d -o web-radio -g web-radio -m 0750 /var/lib/web_radio
 install -d -o web-radio -g web-radio -m 0700 /var/lib/web_radio/music
+install -d -o web-radio -g web-radio -m 0700 /var/lib/web_radio/firmware
 install -d -m 0755 /var/www/html
 
 # Keep one backup of the original Apache default page, outside the web root.
@@ -60,4 +61,4 @@ PY
 install -o root -g root -m 0644 index.html /var/www/html/index.html
 systemctl enable --now apache2
 systemctl reload apache2
-echo "Web Radio installed. Open http://<server-ip>/"
+echo "Play Media installed. Open http://<server-ip>/"
