@@ -196,6 +196,7 @@ function controls() {
   $("music-search").disabled = !state;
   $("clear-selection").disabled = !available || !musicSelected.size;
   $("add-to-playlist").disabled = !available || !musicSelected.size;
+  $("add-to-playlist").textContent = editingPlaylist ? "Add to Edited Playlist" : "Add to Playlist";
   $("append-draft").disabled = !available || !editingPlaylist || !musicSelected.size;
   $("playlist-save").disabled = !available || !editingPlaylist;
   $("add-playlist-save").disabled = !available || !addingPlaylist;
@@ -302,8 +303,9 @@ function renderMusic() {
   const queue = $("queue-list");
   queue.replaceChildren();
   $("queue-details").hidden = !state.queue.length;
+  const tracksById = new Map(state.music.map(t => [t.id,t]));
   for (const id of state.queue) {
-    const track = state.music.find(t => t.id === id);
+    const track = tracksById.get(id);
     if (!track) continue;
     const li = document.createElement("li");
     li.textContent = track.name;
@@ -467,6 +469,13 @@ function updatePlaylistTarget() {
 $("add-to-playlist").addEventListener("click", () => {
   const ids = selectedTrackIds();
   if (!ids.length) return;
+  if (playlistDraft) {
+    const before = playlistDraft.ids.length;
+    playlistDraft.ids = [...new Set([...playlistDraft.ids,...ids])];
+    renderPlaylistDraft();
+    musicMessage((playlistDraft.ids.length-before) + " files added to the draft. Save the playlist to keep them.");
+    return;
+  }
   closeEditors();
   addDraft = ids;
   $("add-playlist-count").textContent = ids.length + " selected files";
