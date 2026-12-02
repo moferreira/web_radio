@@ -803,7 +803,12 @@ class Radio:
         elif action == "next":
             self.next_track()
         elif action == "stop":
+            destination = self.process_destination
             self.stop()
+            # VLC may have exited before the user presses Stop. Still
+            # disconnect the selected receiver if it has our RTP source.
+            if destination is None:
+                self.notify_receiver_stop(self.destination())
         else:
             raise ValueError("Unknown action.")
         return self.state()

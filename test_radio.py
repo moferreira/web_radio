@@ -64,6 +64,27 @@ class RadioTests(unittest.TestCase):
         self.notify.assert_not_called()
 
     @patch("radio.subprocess.Popen")
+    def test_stop_after_exit_and_receiver_change(self, popen):
+        process = MagicMock()
+        process.poll.return_value = None
+        popen.return_value = process
+        station = self.app.stations[0]["id"]
+        first = self.app.destination()
+        self.app.play(station)
+        self.app.action({"action": "add_receiver", "name": "Other",
+                         "ip": "192.168.1.105", "port": 5004})
+        other = self.app.receivers[-1]["id"]
+        with patch.object(self.app, "wait_sender_release"):
+            self.app.action({"action": "select_receiver", "id": other})
+        self.notify.assert_called_once_with(first)
+        self.assertEqual(self.app.process_destination, ("192.168.1.105", 5004))
+        self.notify.reset_mock()
+        process.poll.return_value = 0
+        self.app.reap()
+        self.app.action({"action": "stop"})
+        self.notify.assert_called_once_with(("192.168.1.105", 5004))
+
+    @patch("radio.subprocess.Popen")
     def test_receiver_stop_http(self, popen):
         process = MagicMock()
         process.poll.return_value = None
