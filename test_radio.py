@@ -33,11 +33,59 @@ class RadioTests(unittest.TestCase):
         self.paths.start()
         self.addCleanup(self.paths.stop)
         self.app = radio.Radio()
+        notify_patch = patch.object(radio.Radio, "notify_receiver_stop")
+        self.notify = notify_patch.start()
+        self.addCleanup(notify_patch.stop)
         self.addCleanup(self.app.stop)
 
     def upload(self, name="Test song.mp3", payload=b"fake media"):
         self.app.upload(name, len(payload), io.BytesIO(payload))
         return self.app.music[-1]
+
+    @patch("radio.subprocess.Popen")
+    def test_stop_control_direction_and_destination(self, popen):
+        process = MagicMock()
+        process.poll.return_value = None
+        popen.return_value = process
+        self.app.play(self.app.stations[0]["id"])
+        destination = self.app.destination()
+        self.app.action({"action": "stop"})
+        self.notify.assert_called_once_with(destination)
+        self.notify.reset_mock()
+        with patch.object(self.app, "wait_sender_release"):
+            self.app.play(self.app.stations[0]["id"])
+        with self.assertRaises(PermissionError):
+            self.app.receiver_stop("192.168.1.105", self.app.started_at)
+        self.assertFalse(self.app.receiver_stop(destination[0], self.app.started_at - 1))
+        self.assertIsNotNone(self.app.process)
+        self.assertTrue(self.app.receiver_stop(destination[0], self.app.started_at))
+        self.assertIsNone(self.app.process)
+        self.assertFalse(self.app.receiver_stop(destination[0], self.app.started_at))
+        self.notify.assert_not_called()
+
+    @patch("radio.subprocess.Popen")
+    def test_receiver_stop_http(self, popen):
+        process = MagicMock()
+        process.poll.return_value = None
+        popen.return_value = process
+        self.app.play(self.app.stations[0]["id"])
+        server = radio.ThreadingHTTPServer(("127.0.0.1", 0), radio.Handler)
+        server.radio = self.app
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/api/receiver/stop"
+        for headers in ({}, {"X-Radio-Control": "1"},
+                        {"X-Radio-Control": "1", "X-Radio-Peer": "192.168.1.105"}):
+            with self.assertRaises(HTTPError) as error:
+                urlopen(Request(url, data=b"", headers=headers), timeout=3)
+            self.assertEqual(error.exception.code, 403)
+        headers = {"X-Radio-Control": "1", "X-Radio-Peer": radio.ESP_IP}
+        with urlopen(Request(url, data=b"", headers=headers), timeout=3) as response:
+            self.assertTrue(json.load(response)["stopped"])
+        self.assertIsNone(self.app.process)
+        self.notify.assert_not_called()
 
     def test_existing_radio_format_and_persistence(self):
         old = self.app.stations[0]

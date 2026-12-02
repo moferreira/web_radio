@@ -97,6 +97,31 @@ Music starts again at the beginning of that queue (no seeking). A short
 pause is normal. The current ESP firmware always listens on UDP 5004;
 changing the server-side port does not reconfigure the device.
 
+### Receiver Stop control
+
+With the matching stream-driven ESP firmware, no Play API is necessary:
+RTP starts Bluetooth connection attempts. When Stop is clicked (or a
+playing item is deleted/edited), VLC is terminated before the server
+sends an empty HTTP POST to the actual receiver's port 80, /api/stop.
+Changing receivers also stops the old receiver; changing tracks or stations
+on the same receiver does not unnecessarily disconnect Bluetooth.
+
+A normal unexpected Bluetooth disconnection during playback sends an
+empty POST to /api/receiver/stop on the RTP source IP (port 80). Both
+directions require X-Radio-Control: 1. Apache overwrites X-Radio-Peer
+with the actual remote address; the backend accepts notifications only
+from the current VLC destination. Receiver-originated Stop does not
+send a Stop back. Browser state updates on Refresh (no polling).
+Requests received before a new VLC session are ignored; without a shared
+RTP session identifier, a delayed request arriving after a new session
+from the same receiver cannot be distinguished perfectly. This control
+is intended for a trusted LAN, not authentication or Internet exposure.
+
+Receiver Stop is best effort, bounded by HTTP timeouts; offline/older
+firmware does not prevent VLC from stopping. The new firmware also
+disconnects after 30 seconds without RTP. Upgrade the server first,
+then the ESP application by OTA; existing receivers and media are kept.
+
 ## ESP firmware distribution
 
 Upload Firmware accepts a complete 4 MiB flash image for the original ESP32

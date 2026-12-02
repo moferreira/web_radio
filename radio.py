@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local web_radio backend. No third-party Python modules."""
 import hmac
+import http.client
 import hashlib
 import re
 import struct
@@ -199,6 +200,8 @@ class Radio:
         self.repeat = False
         self.shuffle = False
         self.stopped_at = 0.0
+        self.started_at = 0.0
+        self.process_destination = None
         self.lock = threading.RLock()
         self.upload_lock = threading.Lock()
         self.load_receivers()
@@ -566,6 +569,8 @@ class Radio:
         if self.process is not None and self.process.poll() is not None:
             print(f"VLC exited: {self.process.returncode}", flush=True)
             self.process = None
+            self.process_destination = None
+            self.started_at = 0.0
             self.current = None
             self.current_playlist = None
             self.queue = []
@@ -574,7 +579,38 @@ class Radio:
             RC_SOCKET.unlink(missing_ok=True)
             PLAYLIST_FILE.unlink(missing_ok=True)
 
-    def stop(self):
+    @staticmethod
+    def notify_receiver_stop(destination):
+        # Best effort: older/offline receivers fall back to their own policy.
+        # No proxy, redirects, polling or new persistent connection.
+        conn = http.client.HTTPConnection(destination[0], 80, timeout=1.5)
+        try:
+            conn.request("POST", "/api/stop", body=b"",
+                         headers={"X-Radio-Control": "1", "Connection": "close"})
+            response = conn.getresponse()
+            if response.status != 200:
+                print(f"Receiver Stop {destination[0]}: HTTP {response.status}", flush=True)
+        except (OSError, http.client.HTTPException) as exc:
+            print(f"Receiver Stop {destination[0]}: {exc}", flush=True)
+        finally:
+            conn.close()
+
+    def receiver_stop(self, peer, received_at):
+        """Called under lock; do not echo Stop back to the receiver."""
+        self.reap()
+        if self.process is None or self.process_destination is None:
+            return False
+        if peer != self.process_destination[0]:
+            raise PermissionError("Not the active receiver.")
+        # Requests received before a newly started VLC process cannot stop it.
+        if received_at < self.started_at:
+            return False
+        self.stop(notify=False)
+        print(f"Playback stopped by receiver {peer}", flush=True)
+        return True
+
+    def stop(self, notify=True):
+        destination = self.process_destination
         if self.process is not None:
             if self.process.poll() is None:
                 self.process.terminate()
@@ -585,12 +621,17 @@ class Radio:
                     self.process.wait()
             self.process = None
             self.stopped_at = time.monotonic()
+        self.process_destination = None
+        self.started_at = 0.0
         self.current = None
         self.current_playlist = None
         self.queue = []
         self.repeat = self.shuffle = False
         RC_SOCKET.unlink(missing_ok=True)
         PLAYLIST_FILE.unlink(missing_ok=True)
+        # Terminate VLC first, then ask its actual receiver to disconnect.
+        if notify and destination is not None:
+            self.notify_receiver_stop(destination)
 
     def wait_sender_release(self):
         # The ESP locks a sender's IP, source port and SSRC for two seconds.
@@ -603,7 +644,9 @@ class Radio:
         self.reap()
         if self.current == station_id and self.process is not None:
             return
-        self.stop()
+        # A same-receiver station change is not a user Stop; keep Bluetooth
+        # connected across the existing 2.1 s RTP source-release interval.
+        self.stop(notify=False)
         self.wait_sender_release()
         ip, port = self.destination()
         sout = ("#transcode{acodec=s16b,samplerate=44100,channels=2}"
@@ -615,6 +658,8 @@ class Radio:
             stdin=subprocess.DEVNULL,
             cwd=STATE_DIR,
         )
+        self.process_destination = (ip, port)
+        self.started_at = time.monotonic()
         self.current = station_id
         print(f"VLC started for station {station_id}, pid={self.process.pid}", flush=True)
 
@@ -632,7 +677,7 @@ class Radio:
                 raise ValueError("A music file is missing.")
         if shuffle:
             random.shuffle(tracks)
-        self.stop()
+        self.stop(notify=False)
         self.wait_sender_release()
         # Keep one VLC process and one stream output for the whole playlist.
         # Only server-generated absolute file URIs are written to the M3U.
@@ -654,6 +699,8 @@ class Radio:
         except OSError:
             PLAYLIST_FILE.unlink(missing_ok=True)
             raise
+        self.process_destination = (ip, port)
+        self.started_at = time.monotonic()
         self.queue = [item["id"] for item in tracks]
         self.shuffle, self.repeat = shuffle, repeat
         print(f"VLC playlist started: {len(tracks)} tracks, pid={self.process.pid}", flush=True)
@@ -819,7 +866,32 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def receiver_stop_request(self):
+        # Apache overwrites X-Radio-Peer with the actual TCP peer. The
+        # backend is loopback-only. A custom header blocks ordinary
+        # cross-origin browser forms; this remains a trusted-LAN protocol.
+        received_at = time.monotonic()
+        if self.headers.get("X-Radio-Control") != "1":
+            return self.reply(403, {"error": "Receiver control header required."})
+        if self.headers.get("Content-Length", "0") != "0" or self.headers.get("Transfer-Encoding"):
+            return self.reply(400, {"error": "Expected an empty request."})
+        try:
+            peer = str(ipaddress.IPv4Address(self.headers.get("X-Radio-Peer", "")))
+        except ValueError:
+            return self.reply(403, {"error": "Missing receiver address."})
+        try:
+            with self.server.radio.lock:
+                stopped = self.server.radio.receiver_stop(peer, received_at)
+        except PermissionError:
+            return self.reply(403, {"error": "Not the active receiver."})
+        except OSError as exc:
+            print(f"Receiver Stop failed: {exc}", flush=True)
+            return self.reply(500, {"error": "Stop failed."})
+        self.reply(200, {"stopped": stopped})
+
     def do_POST(self):
+        if self.path == "/api/receiver/stop":
+            return self.receiver_stop_request()
         if self.path not in ("/api/action", "/api/upload", "/api/firmware/upload"):
             return self.reply(404, {"error": "Not found."})
         token = self.headers.get("X-Radio-Token", "")

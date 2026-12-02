@@ -33,7 +33,7 @@ fi
 
 install -o root -g root -m 0644 web_radio.service /etc/systemd/system/web_radio.service
 install -o root -g root -m 0644 web_radio.apache.conf /etc/apache2/conf-available/web_radio.conf
-a2enmod proxy proxy_http env
+a2enmod proxy proxy_http env headers
 a2enconf web_radio
 apache2ctl configtest
 
