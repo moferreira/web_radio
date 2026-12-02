@@ -1,5 +1,7 @@
 """Regression tests for the radio and local music library (no network or VLC needed)."""
 import io
+import os
+import socket
 import json
 import struct
 import hashlib
@@ -36,6 +38,10 @@ class RadioTests(unittest.TestCase):
         notify_patch = patch.object(radio.Radio, "notify_receiver_stop")
         self.notify = notify_patch.start()
         self.addCleanup(notify_patch.stop)
+        ports_patch = patch.object(radio, "rtp_source_ports", return_value={34567})
+        self.ports = ports_patch.start()
+        self.real_ports = ports_patch
+        self.addCleanup(ports_patch.stop)
         self.addCleanup(self.app.stop)
 
     def upload(self, name="Test song.mp3", payload=b"fake media"):
@@ -50,17 +56,19 @@ class RadioTests(unittest.TestCase):
         self.app.play(self.app.stations[0]["id"])
         destination = self.app.destination()
         self.app.action({"action": "stop"})
-        self.notify.assert_called_once_with(destination)
+        self.notify.assert_called_once_with(destination, {34567})
         self.notify.reset_mock()
         with patch.object(self.app, "wait_sender_release"):
             self.app.play(self.app.stations[0]["id"])
         with self.assertRaises(PermissionError):
-            self.app.receiver_stop("192.168.1.105", self.app.started_at)
-        self.assertFalse(self.app.receiver_stop(destination[0], self.app.started_at - 1))
+            self.app.receiver_stop("192.168.1.105", self.app.started_at, 34567)
+        self.assertFalse(self.app.receiver_stop(destination[0], self.app.started_at - 1, 34567))
         self.assertIsNotNone(self.app.process)
-        self.assertTrue(self.app.receiver_stop(destination[0], self.app.started_at))
+        self.assertFalse(self.app.receiver_stop(destination[0], self.app.started_at, 34568))
+        self.assertIsNotNone(self.app.process)
+        self.assertTrue(self.app.receiver_stop(destination[0], self.app.started_at, 34567))
         self.assertIsNone(self.app.process)
-        self.assertFalse(self.app.receiver_stop(destination[0], self.app.started_at))
+        self.assertFalse(self.app.receiver_stop(destination[0], self.app.started_at, 34567))
         self.notify.assert_not_called()
 
     @patch("radio.subprocess.Popen")
@@ -88,7 +96,7 @@ class RadioTests(unittest.TestCase):
         other = self.app.receivers[-1]["id"]
         with patch.object(self.app, "wait_sender_release"):
             self.app.action({"action": "select_receiver", "id": other})
-        self.notify.assert_called_once_with(first)
+        self.notify.assert_called_once_with(first, {34567})
         self.assertEqual(self.app.process_destination, ("192.168.1.105", 5004))
         self.notify.reset_mock()
         process.poll.return_value = 0
@@ -110,15 +118,37 @@ class RadioTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_port}/api/receiver/stop"
         for headers in ({}, {"X-Radio-Control": "1"},
-                        {"X-Radio-Control": "1", "X-Radio-Peer": "192.168.1.105"}):
+                        {"X-Radio-Control": "1", "X-Radio-Peer": "192.168.1.105", "X-Radio-RTP-Port": "34567"}):
             with self.assertRaises(HTTPError) as error:
                 urlopen(Request(url, data=b"", headers=headers), timeout=3)
             self.assertEqual(error.exception.code, 403)
         headers = {"X-Radio-Control": "1", "X-Radio-Peer": radio.ESP_IP}
+        with self.assertRaises(HTTPError) as error:
+            urlopen(Request(url, data=b"", headers=headers), timeout=3)
+        self.assertEqual(error.exception.code, 400)
+        headers["X-Radio-RTP-Port"] = "34568"
+        with urlopen(Request(url, data=b"", headers=headers), timeout=3) as response:
+            self.assertFalse(json.load(response)["stopped"])
+        self.assertIsNotNone(self.app.process)
+        headers["X-Radio-RTP-Port"] = "34567"
         with urlopen(Request(url, data=b"", headers=headers), timeout=3) as response:
             self.assertTrue(json.load(response)["stopped"])
         self.assertIsNone(self.app.process)
         self.notify.assert_not_called()
+
+    def test_real_rtp_socket_identification(self):
+        # Use the real helper and connected loopback UDP sockets.
+        self.real_ports.stop()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            destination = receiver.getsockname()
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.connect(destination)
+                port = sender.getsockname()[1]
+                proc = MagicMock(pid=os.getpid())
+                self.assertIn(port, radio.rtp_source_ports(proc, destination))
+                self.assertNotIn(port, radio.rtp_source_ports(
+                    proc, ("127.0.0.2", destination[1])))
 
     def test_existing_radio_format_and_persistence(self):
         old = self.app.stations[0]

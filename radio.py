@@ -52,6 +52,50 @@ VLC = "/usr/bin/cvlc"
 TOKEN = secrets.token_urlsafe(32)
 
 
+# Match the current VLC child's connected UDP socket, including its
+# destination. The source port is an additional stale-request guard.
+def rtp_source_ports(process, destination):
+    pid = process.pid
+    if type(pid) is not int or pid <= 0:
+        return set()
+    proc = Path("/proc") / str(pid)
+    try:
+        inodes = set()
+        for fd in (proc / "fd").iterdir():
+            try:
+                target = os.readlink(fd)
+            except FileNotFoundError:
+                continue
+            if target.startswith("socket:[") and target.endswith("]"):
+                inodes.add(target[8:-1])
+        result = set()
+        ip, port = destination
+        for name in ("udp", "udp6"):
+            try:
+                rows = (proc / "net" / name).read_text().splitlines()[1:]
+            except FileNotFoundError:
+                continue
+            for line in rows:
+                fields = line.split()
+                if len(fields) < 10 or fields[9] not in inodes:
+                    continue
+                remote, remote_port = fields[2].rsplit(":", 1)
+                if int(remote_port, 16) != port:
+                    continue
+                # Linux prints native-endian 32-bit words in /proc/net.
+                raw = b"".join(struct.pack("=I", int(remote[i:i+8], 16))
+                               for i in range(0, len(remote), 8))
+                address = ipaddress.ip_address(raw)
+                if isinstance(address, ipaddress.IPv6Address):
+                    address = address.ipv4_mapped
+                if address is not None and str(address) == ip:
+                    result.add(int(fields[1].rsplit(":", 1)[1], 16))
+        return result
+    except (OSError, ValueError, struct.error) as exc:
+        print(f"Cannot identify VLC RTP socket: {exc}", flush=True)
+        return set()
+
+
 def validate_station(name, url):
     if not isinstance(name, str) or not isinstance(url, str):
         raise ValueError("Name and URL must be strings.")
@@ -580,22 +624,25 @@ class Radio:
             PLAYLIST_FILE.unlink(missing_ok=True)
 
     @staticmethod
-    def notify_receiver_stop(destination):
-        # Best effort: older/offline receivers fall back to their own policy.
-        # No proxy, redirects, polling or new persistent connection.
-        conn = http.client.HTTPConnection(destination[0], 80, timeout=1.5)
-        try:
-            conn.request("POST", "/api/stop", body=b"",
-                         headers={"X-Radio-Control": "1", "Connection": "close"})
-            response = conn.getresponse()
-            if response.status != 200:
-                print(f"Receiver Stop {destination[0]}: HTTP {response.status}", flush=True)
-        except (OSError, http.client.HTTPException) as exc:
-            print(f"Receiver Stop {destination[0]}: {exc}", flush=True)
-        finally:
-            conn.close()
+    def notify_receiver_stop(destination, source_ports=()):
+        # Best effort. An unqualified STOP is only accepted by the new
+        # ESP when RTP is already inactive. No persistent connection.
+        for port in sorted(source_ports) or [0]:
+            conn = http.client.HTTPConnection(destination[0], 80, timeout=1.5)
+            try:
+                headers = {"X-Radio-Control": "1", "Connection": "close"}
+                if port:
+                    headers["X-Radio-RTP-Port"] = str(port)
+                conn.request("POST", "/api/stop", body=b"", headers=headers)
+                response = conn.getresponse()
+                if response.status != 200:
+                    print(f"Receiver Stop {destination[0]}: HTTP {response.status}", flush=True)
+            except (OSError, http.client.HTTPException) as exc:
+                print(f"Receiver Stop {destination[0]}: {exc}", flush=True)
+            finally:
+                conn.close()
 
-    def receiver_stop(self, peer, received_at):
+    def receiver_stop(self, peer, received_at, source_port):
         """Called under lock; do not echo Stop back to the receiver."""
         self.reap()
         if self.process is None or self.process_destination is None:
@@ -605,14 +652,21 @@ class Radio:
         # Requests received before a newly started VLC process cannot stop it.
         if received_at < self.started_at:
             return False
+        if source_port not in rtp_source_ports(self.process, self.process_destination):
+            print(f"Ignored stale or unverified receiver Stop from {peer}, "
+                  f"RTP port {source_port}", flush=True)
+            return False
         self.stop(notify=False)
         print(f"Playback stopped by receiver {peer}", flush=True)
         return True
 
     def stop(self, notify=True):
         destination = self.process_destination
+        source_ports = set()
         if self.process is not None:
             if self.process.poll() is None:
+                if notify and destination is not None:
+                    source_ports = rtp_source_ports(self.process, destination)
                 self.process.terminate()
                 try:
                     self.process.wait(timeout=3)
@@ -631,7 +685,7 @@ class Radio:
         PLAYLIST_FILE.unlink(missing_ok=True)
         # Terminate VLC first, then ask its actual receiver to disconnect.
         if notify and destination is not None:
-            self.notify_receiver_stop(destination)
+            self.notify_receiver_stop(destination, source_ports)
 
     def wait_sender_release(self):
         # The ESP locks a sender's IP, source port and SSRC for two seconds.
@@ -884,9 +938,12 @@ class Handler(BaseHTTPRequestHandler):
             peer = str(ipaddress.IPv4Address(self.headers.get("X-Radio-Peer", "")))
         except ValueError:
             return self.reply(403, {"error": "Missing receiver address."})
+        source_port = self.headers.get("X-Radio-RTP-Port", "")
+        if not re.fullmatch(r"[0-9]{1,5}", source_port) or not 1 <= int(source_port) <= 65535:
+            return self.reply(400, {"error": "Invalid RTP source port."})
         try:
             with self.server.radio.lock:
-                stopped = self.server.radio.receiver_stop(peer, received_at)
+                stopped = self.server.radio.receiver_stop(peer, received_at, int(source_port))
         except PermissionError:
             return self.reply(403, {"error": "Not the active receiver."})
         except OSError as exc:

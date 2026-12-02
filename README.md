@@ -115,10 +115,18 @@ directions require X-Radio-Control: 1. Apache overwrites X-Radio-Peer
 with the actual remote address; the backend accepts notifications only
 from the current VLC destination. Receiver-originated Stop does not
 send a Stop back. Browser state updates on Refresh (no polling).
-Requests received before a new VLC session are ignored; without a shared
-RTP session identifier, a delayed request arriving after a new session
-from the same receiver cannot be distinguished perfectly. This control
-is intended for a trusted LAN, not authentication or Internet exposure.
+Both directions also carry X-Radio-RTP-Port (the RTP source UDP port).
+The backend checks this port against the current VLC child's connected
+UDP socket and exact destination via Linux /proc; the receiver checks
+it against its last accepted RTP source. This helps reject delayed
+requests after a new playback begins. Requests received before a new
+VLC session are also ignored. Very rare UDP port reuse remains possible;
+this is not a cryptographic session identifier. An unqualified server
+Stop (e.g. after VLC exits) can only stop a receiver with inactive RTP.
+If socket identification fails, an unverified receiver Stop is ignored,
+but that RTP source remains suppressed locally; a new Play re-arms it.
+This control is intended for a trusted LAN, not authentication or
+Internet exposure.
 
 Receiver Stop is best effort, bounded by HTTP timeouts; offline/older
 firmware does not prevent VLC from stopping. The new firmware also
