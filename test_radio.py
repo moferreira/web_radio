@@ -64,6 +64,18 @@ class RadioTests(unittest.TestCase):
         self.notify.assert_not_called()
 
     @patch("radio.subprocess.Popen")
+    def test_play_same_station_rearms_without_stop_notification(self, popen):
+        process = MagicMock()
+        process.poll.return_value = None
+        popen.return_value = process
+        station = self.app.stations[0]["id"]
+        self.app.play(station)
+        with patch.object(self.app, "wait_sender_release"):
+            self.app.play(station)
+        self.assertEqual(popen.call_count, 2)
+        self.notify.assert_not_called()
+
+    @patch("radio.subprocess.Popen")
     def test_stop_after_exit_and_receiver_change(self, popen):
         process = MagicMock()
         process.poll.return_value = None

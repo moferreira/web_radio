@@ -100,7 +100,10 @@ changing the server-side port does not reconfigure the device.
 ### Receiver Stop control
 
 With the matching stream-driven ESP firmware, no Play API is necessary:
-RTP starts Bluetooth connection attempts. When Stop is clicked (or a
+RTP starts Bluetooth connection attempts. Explicit Play always starts
+a fresh VLC process, even for the current station, so a missed Stop
+notification cannot prevent the user from re-arming the receiver.
+When Stop is clicked (or a
 playing item is deleted/edited), VLC is terminated before the server
 sends an empty HTTP POST to the actual receiver's port 80, /api/stop.
 Changing receivers also stops the old receiver; changing tracks or stations

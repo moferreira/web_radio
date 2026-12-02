@@ -642,8 +642,8 @@ class Radio:
     def play(self, station_id):
         station = self.find(station_id)
         self.reap()
-        if self.current == station_id and self.process is not None:
-            return
+        # Explicit Play always creates a fresh RTP session, including
+        # replaying the same station after a missed receiver notification.
         # A same-receiver station change is not a user Stop; keep Bluetooth
         # connected across the existing 2.1 s RTP source-release interval.
         self.stop(notify=False)
